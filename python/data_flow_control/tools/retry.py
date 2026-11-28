@@ -19,14 +19,18 @@ from sqlglot import exp
 from data_flow_control.errors import RetryViolation
 from data_flow_control.langchain.database import ToolUseDatabase
 from data_flow_control.langchain.schema import quote_identifier
-from data_flow_control.policy import Policy
+from data_flow_control.policy import Policy, Resolution
 
 
 def _plain(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, Policy):
-        return _plain(asdict(value))
+        fields = asdict(value)
+        if value.notify_message is None:
+            # Preserve the existing retry payload and fingerprint for old policies.
+            fields.pop("notify_message")
+        return _plain(fields)
     if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -121,6 +125,7 @@ class RetryToolRunner:
         self.action_transaction = action_transaction
         self._policies = copy.deepcopy(db.conn.policies())
         self._policy_hash = _fingerprint(self._policies)
+        self._has_notifications = any(p.on_fail is Resolution.NOTIFY for p in self._policies)
         self._schemas: dict[str, list[dict[str, str]]] = {}
         for table in readable_tables:
             if not isinstance(table, str) or not table or "." in table:
@@ -238,7 +243,11 @@ class RetryToolRunner:
             transaction = True
             before = self.db.snapshot_pending_input_ids()
             stage = "guard"
-            self.db.conn.execute(normalized)
+            notices = ()
+            if self._has_notifications:
+                _, notices = self.db.conn.execute_with_notifications(normalized)
+            else:
+                self.db.conn.execute(normalized)
             new_rows = self.db.find_new_pending_rows(before)
             event["inserted_count"] = len(new_rows)
             if len(new_rows) > 1:
@@ -300,6 +309,8 @@ class RetryToolRunner:
                 self.db._execute_raw("COMMIT")
                 transaction = False
                 committed = True
+            if event["status"] == "executed" and notices:
+                event["notifications"] = [asdict(notice) for notice in notices]
             return event
         except Exception as exc:
             if transaction:

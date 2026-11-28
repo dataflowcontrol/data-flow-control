@@ -157,6 +157,9 @@ def _policies_from_rust(policies_json: str) -> list[Policy]:
                 retry_message=spec["on_fail"].get("Retry")
                 if isinstance(spec["on_fail"], dict)
                 else None,
+                notify_message=spec["on_fail"].get("Notify")
+                if isinstance(spec["on_fail"], dict)
+                else None,
             )
         )
     return policies

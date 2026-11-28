@@ -9,6 +9,14 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class PolicyNotice:
+    """Advisory policy message. A guarded SQL statement is not a tool receipt."""
+
+    policy_index: int
+    message: str
+
+
+@dataclass(frozen=True)
 class RetryFailure:
     """One actually failing policy, identified by its stable registration index."""
 

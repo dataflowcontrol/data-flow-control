@@ -276,10 +276,11 @@ fn rewrite_action_filter_for_outer(
     propagated: &mut HashMap<String, (Expr, String)>,
 ) -> PolicyResolutionAction {
     match action {
-        PolicyResolutionAction::Retry {
+        PolicyResolutionAction::Message {
             filter,
             policy_index,
-        } => PolicyResolutionAction::Retry {
+            notify,
+        } => PolicyResolutionAction::Message {
             filter: rewrite_filter_for_outer(
                 filter,
                 projected_names,
@@ -288,6 +289,7 @@ fn rewrite_action_filter_for_outer(
                 propagated,
             ),
             policy_index,
+            notify,
         },
         PolicyResolutionAction::Filter {
             filter,

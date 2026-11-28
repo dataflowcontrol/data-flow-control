@@ -10,6 +10,7 @@ pub enum Resolution {
     Remove,
     Kill,
     Retry(String),
+    Notify(String),
     Udf(String),
     RelationUdf(String),
     Ui,
@@ -25,8 +26,9 @@ impl Resolution {
         if upper == "KILL" {
             return Ok(Self::Kill);
         }
-        if upper.starts_with("RETRY") {
-            let rest = trimmed[5..].trim();
+        if upper.starts_with("RETRY") || upper.starts_with("NOTIFY") {
+            let notify = upper.starts_with("NOTIFY");
+            let rest = trimmed[if notify { 6 } else { 5 }..].trim();
             let literal = rest
                 .strip_prefix('(')
                 .and_then(|s| s.strip_suffix(')'))
@@ -44,7 +46,11 @@ impl Resolution {
                 }
                 message.push(ch);
             }
-            return Ok(Self::Retry(message));
+            return Ok(if notify {
+                Self::Notify(message)
+            } else {
+                Self::Retry(message)
+            });
         }
         if upper == "UI" {
             return Ok(Self::Ui);
@@ -77,6 +83,7 @@ impl Resolution {
             Self::Remove => "REMOVE".to_string(),
             Self::Kill => "KILL".to_string(),
             Self::Retry(message) => format!("RETRY('{}')", message.replace('\'', "''")),
+            Self::Notify(message) => format!("NOTIFY('{}')", message.replace('\'', "''")),
             Self::Udf(name) => format!("UDF {name}"),
             Self::RelationUdf(name) => format!("RELATION UDF {name}"),
             Self::Ui => "UI".to_string(),
@@ -84,7 +91,10 @@ impl Resolution {
     }
 
     pub fn is_tuple_resolution(&self) -> bool {
-        matches!(self, Self::Kill | Self::Retry(_) | Self::Udf(_))
+        matches!(
+            self,
+            Self::Kill | Self::Retry(_) | Self::Notify(_) | Self::Udf(_)
+        )
     }
 
     pub fn is_relation_resolution(&self) -> bool {
@@ -297,7 +307,10 @@ pub fn parse_policy_text(text: &str) -> Result<PolicyIr, PolicyParseError> {
             queries: HashMap::new(),
         });
     let constraint = raw.constraint;
-    let resolution = raw.on_fail;
+    let resolution = Resolution::parse(&raw.on_fail)?;
+    if matches!(resolution, Resolution::Notify(_)) && sink.is_none() {
+        return Err(PolicyParseError::MissingClause("SINK for NOTIFY"));
+    }
     let description = raw.description.and_then(blank_to_none);
 
     let parsed_sources = parse_sources(&sources)?;
@@ -314,7 +327,7 @@ pub fn parse_policy_text(text: &str) -> Result<PolicyIr, PolicyParseError> {
         sink_alias,
         source_aliases: parsed_sources.aliases,
         constraint,
-        on_fail: Resolution::parse(&resolution)?,
+        on_fail: resolution,
         description,
     })
 }

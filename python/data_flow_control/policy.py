@@ -19,6 +19,7 @@ class Resolution(Enum):
     REMOVE = "REMOVE"
     KILL = "KILL"
     RETRY = "RETRY"
+    NOTIFY = "NOTIFY"
     UDF = "UDF"
     RELATION_UDF = "RELATION UDF"
     UI = "UI"
@@ -32,6 +33,8 @@ class Resolution(Enum):
             return cls.KILL
         if upper == "RETRY" or upper.startswith("RETRY("):
             return cls.RETRY
+        if upper == "NOTIFY" or upper.startswith("NOTIFY("):
+            return cls.NOTIFY
         if upper == "UI":
             return cls.UI
         if upper.startswith("UDF "):
@@ -56,6 +59,7 @@ class Policy:
     dimension_queries: dict[str, str] | None = None
     udf_name: str | None = None
     retry_message: str | None = None
+    notify_message: str | None = None
 
     def __post_init__(self) -> None:
         if self.sources is None:
@@ -95,6 +99,13 @@ class Policy:
                 raise ValueError("retry_message must be a string for RETRY")
         elif self.retry_message is not None:
             raise ValueError("retry_message is only valid for RETRY")
+        if self.on_fail is Resolution.NOTIFY:
+            if not isinstance(self.notify_message, str):
+                raise ValueError("notify_message must be a string for NOTIFY")
+            if not self.sink:
+                raise ValueError("NOTIFY requires a tool input sink")
+        elif self.notify_message is not None:
+            raise ValueError("notify_message is only valid for NOTIFY")
         if not self.sources and self.sink is None:
             raise ValueError("Either sources or sink must be provided")
         if self.sink_alias is not None and self.sink is None:
@@ -110,6 +121,9 @@ class Policy:
         if self.on_fail is Resolution.RETRY:
             escaped = self.retry_message.replace("'", "''")
             return f"RETRY('{escaped}')"
+        if self.on_fail is Resolution.NOTIFY:
+            escaped = self.notify_message.replace("'", "''")
+            return f"NOTIFY('{escaped}')"
         return self.on_fail.value
 
     @classmethod
@@ -140,6 +154,9 @@ class Policy:
             dimension_queries=spec.get("dimension_queries", {}),
             udf_name=udf_name,
             retry_message=spec["on_fail"].get("Retry")
+            if isinstance(spec["on_fail"], dict)
+            else None,
+            notify_message=spec["on_fail"].get("Notify")
             if isinstance(spec["on_fail"], dict)
             else None,
         )

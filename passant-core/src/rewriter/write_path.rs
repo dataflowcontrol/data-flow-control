@@ -70,20 +70,35 @@ impl PassantRewriter {
             }
             _ => crate::statement_tables::statement_table_keys(statement),
         };
-        let has_retry = self.store.policy_indices().into_iter().any(|index| {
-            self.store.compiled(index).is_some_and(|compiled| {
-                matches!(
-                    compiled.policy.resolution(),
-                    crate::policy::Resolution::Retry(_)
-                ) && super::policy_expr::compiled_policy_applicability(
+        use crate::policy::Resolution;
+        let mut has_retry = false;
+        let mut has_notify = false;
+        for index in self.store.policy_indices() {
+            let Some(compiled) = self.store.compiled(index) else {
+                continue;
+            };
+            let resolution = compiled.policy.resolution();
+            if matches!(resolution, Resolution::Retry(_) | Resolution::Notify(_))
+                && super::policy_expr::compiled_policy_applicability(
                     compiled,
                     &statement_sources,
                     statement_sink.as_ref(),
                     true,
                 )
                 .is_some()
-            })
-        });
+            {
+                has_retry |= matches!(resolution, Resolution::Retry(_));
+                has_notify |= matches!(resolution, Resolution::Notify(_));
+            }
+        }
+        if has_notify
+            && (self.parse_dialect != crate::sql::SqlDialect::DuckDb
+                || !matches!(statement, Statement::Insert(insert) if insert.source.as_ref().is_some_and(|query| matches!(query.body.as_ref(), sqlparser::ast::SetExpr::Select(_)))))
+        {
+            return Err(RewriteError::unsupported_statement(
+                "native NOTIFY requires DuckDB INSERT SELECT",
+            ));
+        }
         if has_retry && !matches!(statement, Statement::Query(_) | Statement::Insert(_)) {
             return Err(RewriteError::unsupported_statement(
                 "native RETRY currently requires SELECT or INSERT SELECT",

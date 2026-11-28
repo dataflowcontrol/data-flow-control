@@ -68,7 +68,7 @@ def resolution_to_python_py(value: str) -> str:
 
 def resolution_to_python(value) -> str:
     if isinstance(value, str):
-        if value.startswith("{") or value.lstrip().upper().startswith("RETRY"):
+        if value.startswith("{") or value.lstrip().upper().startswith(("RETRY", "NOTIFY")):
             return resolution_to_python_py(value)
         return value.upper()
     if isinstance(value, dict):

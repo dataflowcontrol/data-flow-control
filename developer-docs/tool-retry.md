@@ -106,6 +106,39 @@ multiple statements, subqueries/CTEs/set operations, or custom functions in
 agent-generated SQL are accepted by this runner. Native connection support is a
 separate, broader interface and must not be confused with this runner's subset.
 
+## Non-blocking NOTIFY
+
+DuckDB tool input sinks can use `ON FAIL NOTIFY('message')` to advise the
+model without changing the proposed call. For example, this emits a reminder
+after any successful document search:
+
+```sql
+SINK SearchDocumentsInput
+CONSTRAINT FALSE
+ON FAIL NOTIFY('Open a matching document before relying on a search snippet.')
+```
+
+The constraint is evaluated before dispatch, on the same protected
+`INSERT ... SELECT` as RETRY. It does not inspect the response of the current
+call. KILL and REMOVE retain their behavior, and a failing RETRY aborts without
+NOTIFY. Notices never authorize a call that another policy would reject.
+
+`RetryToolRunner.run` and `run_sql` preserve the normal successful result and add
+`result.notifications` (each entry has a `policy_index` and exact `message`)
+only after one tool succeeds and guarded dispatch completes. Zero rows, rejected
+dispatches, and tool failures produce no notices. Multiple notices are ordered
+by policy registration index.
+
+A custom trusted tool host can use
+`sql_result, pending = conn.execute_with_notifications(sql)` to get an immutable
+tuple of statement-local `PolicyNotice` records. This does **not** dispatch a tool
+or deliver a notice. The caller must verify one accepted row, execute that tool,
+and include the notices separately from the native output only after success.
+Neither pending notices from a failed invocation nor notices for an ambiguous
+multi-row insertion should be emitted. Ordinary `conn.execute` rejects a
+triggered NOTIFY rather than silently discarding it. Other backends and writes
+outside DuckDB INSERT SELECT are not covered.
+
 ## Visibility and transactions
 
 Use a dedicated database with only one caller's visible state. `readable_tables`

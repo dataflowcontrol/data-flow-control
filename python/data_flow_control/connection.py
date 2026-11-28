@@ -10,7 +10,7 @@ from .adapters.base import Adapter
 from .adapters.datafusion import DataFusionAdapter
 from .adapters.duckdb import DuckDBAdapter
 from .adapters.registry import create_adapter, sniff_dialect
-from .errors import RetryFailure, RetryViolation, _NativeRetrySignal
+from .errors import PolicyNotice, RetryFailure, RetryViolation, _NativeRetrySignal
 from .options import RewriteOptions, UiUpdateMode
 from .planner import Planner
 from .policy import Policy, Resolution
@@ -319,6 +319,10 @@ class Connection:
                     f"Resolution RETRY is not supported for dialect {self.adapter.dialect!r}: "
                     f"missing capability retry_resolution{detail}"
                 )
+        elif policy.on_fail == Resolution.NOTIFY:
+            if not isinstance(self.adapter, DuckDBAdapter):
+                raise ValueError("Resolution NOTIFY is only supported by the DuckDB adapter")
+            self.adapter.register_notify_function()
         elif policy.on_fail == Resolution.UDF:
             if not self.adapter.capabilities.tuple_udf:
                 raise ValueError(
@@ -492,16 +496,33 @@ class Connection:
         )
 
     def execute(self, query: str, *, params=None, options: RewriteOptions | None = None):
+        result, _ = self._execute(query, params, options, collect_notices=False)
+        return result
+
+    def execute_with_notifications(
+        self, query: str, *, params=None, options: RewriteOptions | None = None
+    ) -> tuple[Any, tuple[PolicyNotice, ...]]:
+        """Execute guarded SQL once and return pending notices tied to this statement.
+
+        The host must only surface pending notices after a corresponding tool
+        invocation succeeds. A successful SQL insert alone does not establish that.
+        """
+        return self._execute(query, params, options, collect_notices=True)
+
+    def _execute(self, query, params, options, *, collect_notices):
         if self._ui_stream_endpoint is not None:
             self.reset_ui_stream()
         if self._statement_may_change_schema(query):
             self._invalidate_catalog_cache()
-            return self.adapter.execute(query, params)
+            return self.adapter.execute(query, params), ()
         rewritten = self.transform_query(query, options=options)
         executable = strip_passant_comment(rewritten)
         self._ensure_ui_stream_extension_for_execute(executable)
         try:
-            result = self.adapter.execute(executable, params)
+            if collect_notices and isinstance(self.adapter, DuckDBAdapter):
+                result, notice_ids = self.adapter._execute_with_notifications(executable, params)
+            else:
+                result, notice_ids = self.adapter.execute(executable, params), ()
         except _NativeRetrySignal as exc:
             failures = []
             for index, _ in exc.failures:
@@ -517,7 +538,13 @@ class Connection:
         followup = self.planner.last_ui_followup_sql()
         if followup:
             self.adapter.execute(followup, params)
-        return result
+        notices = []
+        for index in notice_ids:
+            policy = self.planner.policy_by_index(index)
+            if policy is None or policy.on_fail is not Resolution.NOTIFY:
+                raise RuntimeError(f"Native NOTIFY identified unknown/non-NOTIFY policy {index}")
+            notices.append(PolicyNotice(index, policy.notify_message))
+        return result, tuple(notices)
 
     def fetchall(self, query: str, *, params=None, options: RewriteOptions | None = None):
         result = self.execute(query, params=params, options=options)
