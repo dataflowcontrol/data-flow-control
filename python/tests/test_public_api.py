@@ -14,6 +14,7 @@ def test_public_exports():
         "Dialect",
         "langchain_dfc",
         "Policy",
+        "PolicyNotice",
         "Resolution",
         "RewriteOptions",
         "UiUpdateMode",
