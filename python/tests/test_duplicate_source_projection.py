@@ -20,7 +20,7 @@ def test_derived_duplicate_metric_projection_keeps_single_scan_identity():
         cursor = conn.execute(
             "SELECT g, SUM(v) AS total FROM "
             "(SELECT lineitem.l_quantity AS q, l_quantity AS v, l_orderkey AS g FROM lineitem) AS d GROUP BY g"
-        )
+        ).sql_result
         assert [column[0] for column in cursor.description] == ["g", "total"]
         assert cursor.fetchall() == [(1, 5)]
 

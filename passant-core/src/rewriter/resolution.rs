@@ -189,9 +189,10 @@ fn wrap_select_with_retry(
     let actions = policies
         .into_iter()
         .map(
-            |(policy_index, filter)| super::plan::PolicyResolutionAction::Retry {
+            |(policy_index, filter)| super::plan::PolicyResolutionAction::Message {
                 policy_index,
                 filter,
+                notify: false,
             },
         )
         .collect::<Vec<_>>();
@@ -246,7 +247,7 @@ pub(crate) fn wrap_select_with_resolution_stages(
             A::Filter { filter, .. }
             | A::TupleUdf { filter, .. }
             | A::RelationUdf { filter, .. }
-            | A::Retry { filter, .. }
+            | A::Message { filter, .. }
             | A::Ui { filter, .. } => filter,
         };
         sql.push(' ');
@@ -270,6 +271,7 @@ pub(crate) fn wrap_select_with_resolution_stages(
     let mut kill = Vec::new();
     let mut remove = Vec::new();
     let mut retries = std::collections::BTreeMap::<usize, Vec<String>>::new();
+    let mut notices = std::collections::BTreeMap::<usize, Vec<String>>::new();
     let mut udfs: Vec<(bool, String, Vec<String>)> = Vec::new();
     for action in actions {
         let (filter, kind) = match action {
@@ -277,7 +279,7 @@ pub(crate) fn wrap_select_with_resolution_stages(
             A::TupleUdf {
                 filter, udf_name, ..
             } if udf_name.eq_ignore_ascii_case(PASSANT_KILL_UDF) => (filter, 1),
-            A::Retry { filter, .. } => (filter, 2),
+            A::Message { filter, .. } => (filter, 2),
             A::TupleUdf { filter, .. } => (filter, 3),
             A::RelationUdf { filter, .. } => (filter, 4),
             A::Ui { .. } => {
@@ -292,8 +294,14 @@ pub(crate) fn wrap_select_with_resolution_stages(
             0 => remove.push(pass),
             1 => kill.push(pass),
             2 => {
-                if let A::Retry { policy_index, .. } = action {
-                    retries.entry(*policy_index).or_default().push(pass);
+                if let A::Message {
+                    policy_index,
+                    notify,
+                    ..
+                } = action
+                {
+                    let messages = if *notify { &mut notices } else { &mut retries };
+                    messages.entry(*policy_index).or_default().push(pass);
                 }
             }
             _ => {
@@ -345,43 +353,53 @@ pub(crate) fn wrap_select_with_resolution_stages(
         .chain(&remove)
         .map(|name| Expr::IsTrue(Box::new(col(name))))
         .collect());
-    let retry_parts = retries
-        .iter()
-        .map(|(index, columns)| {
-            let pass = all(columns.iter().map(|name| col(name)).collect());
+    let message_guard = |policies: &std::collections::BTreeMap<usize, Vec<String>>,
+                         function: &str| {
+        let parts = policies
+            .iter()
+            .map(|(index, columns)| {
+                let pass = all(columns.iter().map(|name| col(name)).collect());
+                case_when(
+                    any(and_expr(
+                        survivors.clone(),
+                        Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(pass)))),
+                    )),
+                    string_literal(&index.to_string()),
+                    null_literal(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut concat_args = vec![string_literal(",")];
+        concat_args.extend(parts);
+        let payload = function_call("concat_ws", concat_args);
+        if policies.is_empty() {
+            bool_literal(true)
+        } else {
             case_when(
-                any(and_expr(
-                    survivors.clone(),
-                    Expr::IsNotTrue(Box::new(Expr::Nested(Box::new(pass)))),
-                )),
-                string_literal(&index.to_string()),
-                null_literal(),
+                binary_comparison(payload.clone(), BinaryOperator::NotEq, string_literal("")),
+                function_call(function, vec![payload]),
+                bool_literal(true),
             )
-        })
-        .collect::<Vec<_>>();
-    let mut concat_args = vec![string_literal(",")];
-    concat_args.extend(retry_parts);
-    let payload = function_call("concat_ws", concat_args);
-    let retry_guard = if retries.is_empty() {
-        bool_literal(true)
-    } else {
-        case_when(
-            binary_comparison(payload.clone(), BinaryOperator::NotEq, string_literal("")),
-            function_call("passant_retry_many", vec![payload]),
-            bool_literal(true),
-        )
+        }
     };
-    let guard = if kill.is_empty() && retries.is_empty() {
+    let retry_guard = message_guard(&retries, "passant_retry_many");
+    let notice_guard = message_guard(&notices, "passant_notify_many");
+    let retry_then_notice = if notices.is_empty() {
+        retry_guard
+    } else {
+        case_when(retry_guard, notice_guard, bool_literal(false))
+    };
+    let guard = if kill.is_empty() && retries.is_empty() && notices.is_empty() {
         bool_literal(true)
     } else {
         let aggregate = if kill.is_empty() {
-            retry_guard
+            retry_then_notice
         } else {
             let pass = all(kill.iter().map(|name| col(name)).collect());
             case_when(
                 any(not(pass)),
                 function_call(PASSANT_KILL_UDF, vec![]),
-                retry_guard,
+                retry_then_notice,
             )
         };
         scalar_subquery(aggregate, &input)

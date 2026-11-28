@@ -24,16 +24,26 @@ def test_insert_aggregate_output_check_uses_final_projection_not_inner_column():
         conn.execute(template.format(value=1))
         assert raw.execute("SELECT * FROM target").fetchall() == [(1, 6)]
         with pytest.raises(duckdb.Error):
-            conn.execute(template.format(value=-1)).fetchall()
+            conn.execute(template.format(value=-1)).sql_result.fetchall()
         assert raw.execute("SELECT * FROM target").fetchall() == [(1, 6)]
 
 
 def test_partial_push_output_endpoint_gap_is_reported_before_sql_execution():
     from data_flow_control import PassantRewriteError
+
     raw = duckdb.connect()
     raw.execute("CREATE TABLE a(x INT,y INT); INSERT INTO a VALUES(-1,2)")
     with dfc(raw) as conn:
-        conn.register_policy(Policy(sources=["a"], constraint="_OUTPUT_.x > 0 AND MEDIAN(a.y) > 0", on_fail=Resolution.REMOVE))
-        with pytest.raises(PassantRewriteError, match="partial-push policy evaluation does not yet bind final _OUTPUT_"):
+        conn.register_policy(
+            Policy(
+                sources=["a"],
+                constraint="_OUTPUT_.x > 0 AND MEDIAN(a.y) > 0",
+                on_fail=Resolution.REMOVE,
+            )
+        )
+        with pytest.raises(
+            PassantRewriteError,
+            match="partial-push policy evaluation does not yet bind final _OUTPUT_",
+        ):
             conn.transform_query("SELECT 1 AS x FROM a")
-        assert conn.execute("SELECT y FROM a").fetchall() == [(2,)]
+        assert conn.execute("SELECT y FROM a").sql_result.fetchall() == [(2,)]

@@ -45,6 +45,12 @@ def validate_call_tool_sql(
     except Exception as exc:
         raise ValueError(f"Invalid SQL: {exc}") from exc
 
+    if any(
+        fn.name.lower() in {"passant_notify_many", "passant_retry_many"}
+        for fn in parsed.find_all(exp.Anonymous)
+    ):
+        raise ValueError("Reserved DFC policy transport functions are not callable")
+
     if isinstance(parsed, exp.Insert):
         sink = _insert_target_table(parsed)
         if sink is None:

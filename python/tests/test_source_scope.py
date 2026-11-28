@@ -86,7 +86,7 @@ def test_outer_scope_distinguishes_all_null_contributor_from_padding(join, match
         conn.register_policy(
             Policy(sources=["a", "b"], constraint="FALSE", on_fail=Resolution.REMOVE)
         )
-        cursor = conn.execute(query)
+        cursor = conn.execute(query).sql_result
         expected_rows = [] if matched else [(None, None)] * (2 if join == "FULL" else 1)
         assert cursor.fetchall() == expected_rows
         assert [(c[0], str(c[1])) for c in cursor.description] == expected_schema
@@ -118,7 +118,7 @@ def test_outer_retry_exact_failures_atomicity_and_inapplicable_padding(join, mat
             )
         if matched:
             with pytest.raises(RetryViolation) as caught:
-                conn.execute(query)
+                conn.fetchall(query)
             assert caught.value.messages == ["A's exact\nNULL ☃", "B actual NULL"]
             assert [failure.policy_index for failure in caught.value.failures] == [1, 2]
             assert raw.execute("SELECT * FROM target").fetchall() == []
@@ -146,7 +146,7 @@ def test_outer_scope_preserves_multiplicity_quoted_aliases_and_hidden_name_colli
         conn.register_policy(
             Policy(sources=["a", "b"], constraint="FALSE", on_fail=Resolution.REMOVE)
         )
-        cursor = conn.execute(query)
+        cursor = conn.execute(query).sql_result
         assert sorted(cursor.fetchall(), key=str) == sorted(rows, key=str)
         assert len(rows) == 5
         assert [(c[0], str(c[1])) for c in cursor.description] == schema
@@ -177,7 +177,7 @@ def test_outer_retry_atomicity_and_where_eliminated_match(exclude_match):
             )
         else:
             with pytest.raises(RetryViolation) as caught:
-                conn.execute(query)
+                conn.fetchall(query)
             assert caught.value.messages == ["only matched rows"]
             assert raw.execute("SELECT * FROM target").fetchall() == []
 
@@ -191,7 +191,7 @@ def test_outer_marker_preserves_schema_qualified_unaliased_bindings():
         conn.register_policy(
             Policy(sources=["s.a", "s.b"], constraint="FALSE", on_fail=Resolution.REMOVE)
         )
-        assert sorted(conn.execute(query).fetchall(), key=str) == sorted(
+        assert sorted(conn.execute(query).sql_result.fetchall(), key=str) == sorted(
             [(2, None), (None, 3)], key=str
         )
 
@@ -212,6 +212,6 @@ def test_schema_qualified_outer_scan_binding_in_direct_and_union_arm(set_arm):
         conn.register_policy(
             Policy(sources=["s.a", "s.b"], constraint="FALSE", on_fail=Resolution.REMOVE)
         )
-        result = conn.execute(query)
+        result = conn.execute(query).sql_result
         assert result.description == expected_schema
         assert result.fetchall() == ([(2,), (3,)] if set_arm else [(2,)])

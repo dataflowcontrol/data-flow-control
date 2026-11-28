@@ -10,7 +10,13 @@ from .adapters.base import Adapter
 from .adapters.datafusion import DataFusionAdapter
 from .adapters.duckdb import DuckDBAdapter
 from .adapters.registry import create_adapter, sniff_dialect
-from .errors import RetryFailure, RetryViolation, _NativeRetrySignal
+from .errors import (
+    ExecutionOutcome,
+    PolicyMessage,
+    RetryFailure,
+    RetryViolation,
+    _NativeRetrySignal,
+)
 from .options import RewriteOptions, UiUpdateMode
 from .planner import Planner
 from .policy import Policy, Resolution
@@ -319,6 +325,10 @@ class Connection:
                     f"Resolution RETRY is not supported for dialect {self.adapter.dialect!r}: "
                     f"missing capability retry_resolution{detail}"
                 )
+        elif policy.on_fail == Resolution.NOTIFY:
+            if not isinstance(self.adapter, DuckDBAdapter):
+                raise ValueError("Resolution NOTIFY is only supported by the DuckDB adapter")
+            self.adapter.register_notify_function()
         elif policy.on_fail == Resolution.UDF:
             if not self.adapter.capabilities.tuple_udf:
                 raise ValueError(
@@ -491,41 +501,72 @@ class Connection:
             "extension before execute()."
         )
 
-    def execute(self, query: str, *, params=None, options: RewriteOptions | None = None):
+    def execute(
+        self, query: str, *, params=None, options: RewriteOptions | None = None
+    ) -> ExecutionOutcome:
+        """Execute one SQL statement and return its policy outcome.
+
+        On RETRY the statement is aborted and there is no SQL result. On success
+        the original backend result is returned; NOTIFY messages are pending
+        until the host has verified the corresponding tool's success.
+        """
+        return self._execute(query, params, options, collect_notices=True)
+
+    def _execute(self, query, params, options, *, collect_notices) -> ExecutionOutcome:
         if self._ui_stream_endpoint is not None:
             self.reset_ui_stream()
         if self._statement_may_change_schema(query):
             self._invalidate_catalog_cache()
-            return self.adapter.execute(query, params)
+            return ExecutionOutcome("allowed", self.adapter.execute(query, params))
         rewritten = self.transform_query(query, options=options)
         executable = strip_passant_comment(rewritten)
         self._ensure_ui_stream_extension_for_execute(executable)
         try:
-            result = self.adapter.execute(executable, params)
+            if collect_notices and isinstance(self.adapter, DuckDBAdapter):
+                result, notice_ids = self.adapter._execute_collecting_notices(executable, params)
+            else:
+                result, notice_ids = self.adapter.execute(executable, params), ()
         except _NativeRetrySignal as exc:
-            failures = []
-            for index, _ in exc.failures:
-                policy = self.planner.policy_by_index(index)
-                if policy is None or policy.on_fail is not Resolution.RETRY:
-                    raise RuntimeError(
-                        f"Native RETRY identified unknown/non-RETRY policy {index}"
-                    ) from exc
-                failures.append(RetryFailure(index, policy.retry_message, policy))
-            raise RetryViolation(failures) from exc
+            messages = self._policy_messages((index for index, _ in exc.failures), Resolution.RETRY)
+            return ExecutionOutcome("retry", None, messages)
         if self._statement_may_change_schema(query):
             self._invalidate_catalog_cache()
         followup = self.planner.last_ui_followup_sql()
         if followup:
             self.adapter.execute(followup, params)
-        return result
+        return ExecutionOutcome(
+            "allowed", result, self._policy_messages(notice_ids, Resolution.NOTIFY)
+        )
+
+    def _policy_messages(self, indices, resolution: Resolution) -> tuple[PolicyMessage, ...]:
+        messages = []
+        for index in sorted(set(indices)):
+            policy = self.planner.policy_by_index(index)
+            if policy is None or policy.on_fail is not resolution:
+                raise RuntimeError(
+                    f"Native {resolution.value} identified unknown/non-{resolution.value} policy {index}"
+                )
+            message = (
+                policy.retry_message if resolution is Resolution.RETRY else policy.notify_message
+            )
+            messages.append(PolicyMessage(index, message, policy))
+        return tuple(messages)
+
+    def _fetch_result(self, query, params, options):
+        # These helpers return only rows. Decline NOTIFY at the SQL boundary
+        # instead of executing an insert and silently dropping its pending message.
+        outcome = self._execute(query, params, options, collect_notices=False)
+        if outcome.status == "retry":
+            raise RetryViolation(
+                RetryFailure(m.policy_index, m.message, m.policy) for m in outcome.messages
+            )
+        return outcome.sql_result
 
     def fetchall(self, query: str, *, params=None, options: RewriteOptions | None = None):
-        result = self.execute(query, params=params, options=options)
-        return result.fetchall()
+        return self._fetch_result(query, params, options).fetchall()
 
     def fetchone(self, query: str, *, params=None, options: RewriteOptions | None = None):
-        result = self.execute(query, params=params, options=options)
-        return result.fetchone()
+        return self._fetch_result(query, params, options).fetchone()
 
     def close(self) -> None:
         self.adapter.close()

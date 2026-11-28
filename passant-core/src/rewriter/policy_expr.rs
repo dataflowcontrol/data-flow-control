@@ -921,6 +921,11 @@ pub(crate) fn apply_update_resolution(
     ui_followup: &crate::rewriter::types::UiFollowupCell,
 ) -> Result<(), RewriteError> {
     match on_fail {
+        Resolution::Notify(_) => {
+            return Err(RewriteError::unsupported_statement(
+                "native NOTIFY requires DuckDB INSERT SELECT",
+            ));
+        }
         Resolution::Retry(_) => {
             return Err(RewriteError::unsupported_statement(
                 "RETRY resolution on UPDATE requires a statement-wide resolution stage and is not supported yet",

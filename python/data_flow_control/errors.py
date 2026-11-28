@@ -2,10 +2,28 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from .policy import Policy
+
+
+@dataclass(frozen=True)
+class PolicyMessage:
+    """Message from a winning policy, tied to its stable registration index."""
+
+    policy_index: int
+    message: str
+    policy: Policy
+
+
+@dataclass(frozen=True)
+class ExecutionOutcome:
+    """Result of guarded SQL, not of any later native tool dispatch."""
+
+    status: Literal["allowed", "retry"]
+    sql_result: Any
+    messages: tuple[PolicyMessage, ...] = ()
 
 
 @dataclass(frozen=True)

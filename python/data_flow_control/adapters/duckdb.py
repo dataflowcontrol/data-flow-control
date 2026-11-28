@@ -52,16 +52,23 @@ class DuckDBAdapter:
         return self._conn
 
     def execute(self, sql: str, params: Any = None):
+        result, _ = self._execute(sql, params, collect_notices=False)
+        return result
+
+    def _execute_collecting_notices(self, sql: str, params: Any = None):
+        return self._execute(sql, params, collect_notices=True)
+
+    def _execute(self, sql: str, params: Any, *, collect_notices: bool):
         state = _retry_registrations.get(self._conn)
         if state is not None:
             if not state["lock"].acquire(blocking=False):
                 raise RuntimeError("Overlapping executions on a RETRY connection are not supported")
             state["failure"] = None
             state["active"] = True
+            state["notices"] = set() if collect_notices else None
         try:
-            if params is None:
-                return self._conn.execute(sql)
-            return self._conn.execute(sql, params)
+            result = self._conn.execute(sql) if params is None else self._conn.execute(sql, params)
+            return result, tuple(sorted(state["notices"] or ())) if state else ()
         except duckdb.Error as exc:
             failure = state["failure"] if state is not None else None
             if failure is not None:
@@ -71,6 +78,7 @@ class DuckDBAdapter:
             if state is not None:
                 state["failure"] = None
                 state["active"] = False
+                state["notices"] = None
                 state["lock"].release()
 
     def quote_identifier(self, name: str) -> str:
@@ -107,7 +115,7 @@ class DuckDBAdapter:
         with _retry_registration_lock:
             if self._conn in _retry_registrations:
                 return
-            state = {"failure": None, "active": False, "lock": Lock()}
+            state = {"failure": None, "notices": None, "active": False, "lock": Lock()}
 
             def retry_many(policy_ids: str) -> bool:
                 if not state["active"]:
@@ -130,6 +138,33 @@ class DuckDBAdapter:
                 null_handling="special",
             )
             _retry_registrations[self._conn] = state
+
+    def register_notify_function(self) -> None:
+        with _retry_registration_lock:
+            state = _retry_registrations[self._conn]
+            if state.get("notify_registered"):
+                return
+
+            def notify_many(policy_ids: str) -> bool:
+                if not state["active"] or state["notices"] is None:
+                    raise RuntimeError("Native NOTIFY requires Connection.execute()")
+                parts = policy_ids.split(",") if isinstance(policy_ids, str) else []
+                if not parts or any(
+                    not part or not part.isascii() or not part.isdigit() for part in parts
+                ):
+                    raise RuntimeError("Invalid native NOTIFY policy identity list")
+                state["notices"].update(int(part) for part in parts)
+                return True
+
+            self._conn.create_function(
+                "passant_notify_many",
+                notify_many,
+                ["VARCHAR"],
+                "BOOLEAN",
+                side_effects=True,
+                null_handling="special",
+            )
+            state["notify_registered"] = True
 
     def register_resolution_function(
         self,

@@ -1,12 +1,13 @@
 # Native RETRY and single-attempt tool dispatch
 
 `ON FAIL RETRY('message')` is a native PGN resolution, not an opt-in conversion of
-KILL. A rejected statement raises `RetryViolation`; its `failures` contains only
+KILL. A rejected statement returns an `ExecutionOutcome` with `status="retry"`,
+`sql_result=None`, and `messages` containing only
 actually failing policies, ordered by their stable registration IDs. Messages
 are preserved exactly, including whitespace, Unicode, and SQL-escaped quotes:
 
 ```python
-from data_flow_control import Policy, Resolution, RetryViolation
+from data_flow_control import Policy, Resolution
 
 policy = Policy.from_pgn(
     "SINK SendInput CONSTRAINT SendInput.recipient = 'approved@example.com' "
@@ -36,13 +37,14 @@ is not an established guarantee.
 ## Exact failures and identity
 
 ```python
-try:
-    conn.execute("INSERT INTO SendInput (recipient) SELECT 'wrong@example.com'")
-except RetryViolation as error:
-    for failure in error.failures:
-        print(failure.policy_index, failure.message)
-        # failure.policy is the exact registered policy resolved by stable ID.
-    messages = error.messages  # exact strings, sorted by stable policy ID
+outcome = conn.execute("INSERT INTO SendInput (recipient) SELECT 'wrong@example.com'")
+if outcome.status == "retry":
+    assert outcome.sql_result is None
+    for message in outcome.messages:
+        print(message.policy_index, message.message)
+        # message.policy is the exact registered policy resolved by stable ID.
+else:
+    cursor = outcome.sql_result
 ```
 
 Failure identity is recorded by an execution-local native guard callback (or
@@ -50,11 +52,12 @@ PostgreSQL's dedicated SQLSTATE plus structured diagnostic payload) and resolved
 through the Rust policy store. Python does not infer RETRY by matching
 arbitrary backend exception text. Repeated failures of the same policy are
 deduplicated by ID; different policies with identical messages remain separate.
-For one failure, `message`, `policy_index`, and `policy` are convenient singular
-attributes, and `str(error)` is exactly that message. These attributes are `None`
-for multiple failures; use `failures`/`messages` rather than treating a generic
-exception summary as policy feedback. Backend/parser/planner errors are not
-policy violations.
+A successful statement returns `status="allowed"` and its normal backend result,
+including ordinary statements with no messages. Genuine backend/planner errors
+and KILL still raise. `execute()` no longer returns a bare cursor or raises
+`RetryViolation` for RETRY. Use `sql_result` after checking the status.
+`fetchall()` and `fetchone()` retain their row-only result and raise
+`RetryViolation` on RETRY so existing read-only callers do not silently continue.
 
 ## One proposal per tool-runner call
 
@@ -105,6 +108,39 @@ pure-function subset. No VALUES, metadata writes, other sinks, RETURNING,
 multiple statements, subqueries/CTEs/set operations, or custom functions in
 agent-generated SQL are accepted by this runner. Native connection support is a
 separate, broader interface and must not be confused with this runner's subset.
+
+## Non-blocking NOTIFY
+
+DuckDB tool input sinks can use `ON FAIL NOTIFY('message')` to advise the
+model without changing the proposed call. For example, this emits a reminder
+after any successful document search:
+
+```sql
+SINK SearchDocumentsInput
+CONSTRAINT FALSE
+ON FAIL NOTIFY('Open a matching document before relying on a search snippet.')
+```
+
+The constraint is evaluated before dispatch, on the same protected
+`INSERT ... SELECT` as RETRY. It does not inspect the response of the current
+call. KILL and REMOVE retain their behavior, and a failing RETRY aborts without
+NOTIFY. Notices never authorize a call that another policy would reject.
+
+`RetryToolRunner.run` and `run_sql` preserve the normal successful result and add
+`result.notifications` (each entry has a `policy_index` and exact `message`)
+only after one tool succeeds and guarded dispatch completes. Zero rows, rejected
+dispatches, and tool failures produce no notices. Multiple notices are ordered
+by policy registration index.
+
+The same `conn.execute(sql)` returns pending notifications as immutable
+`PolicyMessage` records in `outcome.messages` when its status is `"allowed"`.
+This does **not** dispatch a tool or deliver a notice. A custom trusted host
+must verify the accepted input, execute the tool, and include the notices
+separately from the native output only after success. Never deliver them on
+zero rows or a failed invocation. The LangChain runner returns notices only if
+the statement ran one or more tools and all succeeded. Row-only fetch helpers
+reject a triggered NOTIFY without committing the guarded statement. Other
+backends and writes outside DuckDB INSERT SELECT are not covered.
 
 ## Visibility and transactions
 

@@ -57,6 +57,7 @@ pub(crate) fn is_enforcement_resolution(resolution: Resolution) -> bool {
         Resolution::Remove
             | Resolution::Kill
             | Resolution::Retry(_)
+            | Resolution::Notify(_)
             | Resolution::Udf(_)
             | Resolution::RelationUdf(_)
             | Resolution::Ui

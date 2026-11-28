@@ -8,6 +8,7 @@ pub enum ResolutionPrecedence {
     Kill,
     Remove,
     Retry,
+    Notify,
     Udf,
 }
 
@@ -70,6 +71,10 @@ impl ResolutionRegistry {
             Resolution::Retry(_) => ResolutionProperties {
                 splittable: false,
                 precedence: Some(P::Retry),
+            },
+            Resolution::Notify(_) => ResolutionProperties {
+                splittable: false,
+                precedence: Some(P::Notify),
             },
             Resolution::Udf(name) | Resolution::RelationUdf(name) => ResolutionProperties {
                 splittable: self

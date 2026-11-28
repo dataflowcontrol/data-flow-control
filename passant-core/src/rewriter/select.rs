@@ -181,7 +181,7 @@ impl PassantRewriter {
             self.store.compiled(index).is_some_and(|compiled| {
                 matches!(
                     compiled.policy.resolution(),
-                    crate::policy::Resolution::Retry(_)
+                    crate::policy::Resolution::Retry(_) | crate::policy::Resolution::Notify(_)
                 ) && super::policy_expr::compiled_policy_applicability(
                     compiled,
                     &policy_tables,

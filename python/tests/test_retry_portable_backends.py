@@ -44,7 +44,7 @@ def register(db):
 def test_exact_all_failures_and_next_execution(db):
     register(db)
     with pytest.raises(RetryViolation) as exc:
-        db.execute("SELECT x FROM a ORDER BY x")
+        db.fetchall("SELECT x FROM a ORDER BY x")
     assert exc.value.messages == ["Don't leak 雪\n", "second"]
     assert [f.policy_index for f in exc.value.failures] == [1, 2]
     assert db.fetchall("SELECT x FROM a WHERE x > 0") == [(1,)]
@@ -105,7 +105,7 @@ def test_sqlite_atomic_multirow_insert_no_rollback_of_prior_work():
     submissions = []
     raw.set_trace_callback(submissions.append)
     with pytest.raises(RetryViolation, match="reject"):
-        db.execute("INSERT INTO target SELECT x FROM a")
+        db.fetchall("INSERT INTO target SELECT x FROM a")
     assert raw.execute("SELECT x FROM target").fetchall() == [(99,)]
     assert raw.in_transaction
     assert len([s for s in submissions if "INSERT INTO target" in s]) == 1
@@ -126,7 +126,7 @@ def test_sqlite_late_fetch_failure_is_raised_before_any_rows_return():
 
 def test_sqlite_buffered_cursor_keeps_fetch_position_and_metadata():
     db = dfc(sqlite3.connect(":memory:"))
-    cursor = db.execute("SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3")
+    cursor = db.execute("SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3").sql_result
     assert cursor.description[0][0] == "x"
     assert cursor.fetchone() == (1,)
     assert cursor.fetchmany(1) == [(2,)]
@@ -137,7 +137,7 @@ def test_sqlite_buffered_cursor_keeps_fetch_position_and_metadata():
 
 def test_sqlite_buffered_cursor_iteration_shares_fetch_position():
     db = dfc(sqlite3.connect(":memory:"))
-    cursor = db.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+    cursor = db.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3").sql_result
     assert iter(cursor) is cursor
     assert next(cursor) == (1,)
     assert cursor.fetchone() == (2,)
@@ -152,7 +152,7 @@ def test_sqlite_buffered_fetchmany_matches_native(size):
     raw = sqlite3.connect(":memory:")
     db = dfc(raw)
     sql = "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3"
-    native, buffered = raw.execute(sql), db.execute(sql)
+    native, buffered = raw.execute(sql), db.execute(sql).sql_result
     assert native.fetchone() == buffered.fetchone()
     try:
         expected = native.fetchmany(size)
@@ -169,7 +169,7 @@ def test_sqlite_buffered_fetchmany_matches_native(size):
 @pytest.mark.parametrize("fetch", ["fetchone", "fetchall", "fetchmany", "next"])
 def test_sqlite_buffered_cursor_closed_lifetime(close_connection, fetch):
     db = dfc(sqlite3.connect(":memory:"))
-    cursor = db.execute("SELECT 1 UNION ALL SELECT 2")
+    cursor = db.execute("SELECT 1 UNION ALL SELECT 2").sql_result
     if close_connection:
         db.close()
     else:
@@ -182,7 +182,7 @@ def test_sqlite_buffered_cursor_closed_lifetime(close_connection, fetch):
 
 def test_sqlite_buffered_cursor_fetchmany_arraysize_and_keyword():
     db = dfc(sqlite3.connect(":memory:"))
-    cursor = db.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+    cursor = db.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3").sql_result
     cursor.arraysize = 2
     assert cursor.fetchmany() == [(1,), (2,)]
     assert cursor.fetchmany(size=1) == [(3,)]
@@ -231,7 +231,7 @@ def test_sqlite_buffered_zero_fetch_preserves_native_position(use_arraysize):
     raw = sqlite3.connect(":memory:")
     db = dfc(raw)
     sql = "SELECT 1 UNION ALL SELECT 2"
-    native, buffered = raw.execute(sql), db.execute(sql)
+    native, buffered = raw.execute(sql), db.execute(sql).sql_result
     if use_arraysize:
         native.arraysize = buffered.arraysize = 0
         assert buffered.fetchmany() == native.fetchmany()

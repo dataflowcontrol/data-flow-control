@@ -28,6 +28,10 @@ The **Rust core** owns policy semantics, rewrite planning, and SQL generation.
 **Python** wraps database connections, syncs catalog snapshots from adapters,
 and executes rewritten SQL. Resolutions are **`REMOVE`**, **`KILL`**, **`RETRY('message')`** (see the engine matrix below), tuple-level **`ON FAIL UDF`**, and
 relation-level **`ON FAIL RELATION UDF`** (DuckDB-first for custom UDF resolutions; see capability table).
+DuckDB tool input sinks also support [non-blocking `NOTIFY('message')`](developer-docs/tool-retry.md#non-blocking-notify).
+
+`Connection.execute(...)` returns an [`ExecutionOutcome`](developer-docs/tool-retry.md#exact-failures-and-identity)
+with `status`, `sql_result`, and `messages`. Check the status before using the backend result.
 
 For opt-in, model-neutral tool-call recovery, see the
 [constraint-aware RETRY integration](developer-docs/tool-retry.md). It uses native PGN

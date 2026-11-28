@@ -16,7 +16,6 @@ import duckdb
 import sqlglot
 from sqlglot import exp
 
-from data_flow_control.errors import RetryViolation
 from data_flow_control.langchain.database import ToolUseDatabase
 from data_flow_control.langchain.schema import quote_identifier
 from data_flow_control.policy import Policy
@@ -26,7 +25,11 @@ def _plain(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, Policy):
-        return _plain(asdict(value))
+        fields = asdict(value)
+        if value.notify_message is None:
+            # Preserve the existing retry payload and fingerprint for old policies.
+            fields.pop("notify_message")
+        return _plain(fields)
     if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -238,7 +241,26 @@ class RetryToolRunner:
             transaction = True
             before = self.db.snapshot_pending_input_ids()
             stage = "guard"
-            self.db.conn.execute(normalized)
+            outcome = self.db.conn.execute(normalized)
+            if outcome.status == "retry":
+                failures = [
+                    {
+                        "policy_index": m.policy_index,
+                        "message": m.message,
+                        "policy": _plain(m.policy),
+                    }
+                    for m in outcome.messages
+                ]
+                first = failures[0] if len(failures) == 1 else None
+                event.update(
+                    message=first["message"] if first else None,
+                    messages=[failure["message"] for failure in failures],
+                    policy_index=first["policy_index"] if first else None,
+                    failed_policy=first["policy"] if first else None,
+                    failures=failures,
+                )
+                detail = first["message"] if first else f"{len(failures)} RETRY policies failed"
+                raise _Rejected("retry", detail)
             new_rows = self.db.find_new_pending_rows(before)
             event["inserted_count"] = len(new_rows)
             if len(new_rows) > 1:
@@ -300,6 +322,10 @@ class RetryToolRunner:
                 self.db._execute_raw("COMMIT")
                 transaction = False
                 committed = True
+            if event["status"] == "executed" and outcome.messages:
+                event["notifications"] = [
+                    {"policy_index": m.policy_index, "message": m.message} for m in outcome.messages
+                ]
             return event
         except Exception as exc:
             if transaction:
@@ -307,23 +333,7 @@ class RetryToolRunner:
                     self.db._execute_raw("ROLLBACK")
                 except Exception as rollback_exc:
                     event["rollback_error"] = str(rollback_exc)
-            if isinstance(exc, RetryViolation) and stage == "guard":
-                category = "retry"
-                event.update(
-                    message=exc.message,
-                    messages=list(exc.messages),
-                    policy_index=exc.policy_index,
-                    failed_policy=_plain(exc.policy),
-                    failures=[
-                        {
-                            "policy_index": failure.policy_index,
-                            "message": failure.message,
-                            "policy": _plain(failure.policy),
-                        }
-                        for failure in exc.failures
-                    ],
-                )
-            elif isinstance(exc, _Rejected):
+            if isinstance(exc, _Rejected):
                 category = exc.category
             elif (
                 stage == "guard"
@@ -344,6 +354,8 @@ class RetryToolRunner:
                 if dispatched
                 else "not_dispatched",
             )
+            if category == "retry" and stage != "guard":
+                raise RuntimeError("Retry classification is only valid in the guard stage") from exc
             event["database_committed"] = committed
             try:
                 if committed:

@@ -110,7 +110,29 @@ def main() -> int:
     else:
         raise AssertionError("OR in one policy bypassed another policy")
     conn.close()
-    print("ok: installed package enforces REMOVE, KILL, INSERT, and policy composition")
+    with dfc(duckdb.connect()) as conn:
+        conn.execute("CREATE TABLE lookup_input (id INTEGER)")
+        conn.register_policies(
+            [
+                Policy.from_pgn(
+                    "SINK lookup_input CONSTRAINT FALSE ON FAIL NOTIFY('Review the match.')"
+                ),
+                Policy.from_pgn(
+                    "SINK lookup_input CONSTRAINT lookup_input.id > 0 "
+                    "ON FAIL RETRY('Choose a positive ID.')"
+                ),
+            ]
+        )
+        denied = conn.execute("INSERT INTO lookup_input SELECT -1")
+        assert denied.status == "retry"
+        assert denied.sql_result is None
+        assert [message.message for message in denied.messages] == ["Choose a positive ID."]
+        accepted = conn.execute("INSERT INTO lookup_input SELECT 1")
+        assert accepted.status == "allowed"
+        assert accepted.sql_result is not None
+        assert [message.message for message in accepted.messages] == ["Review the match."]
+        assert conn.fetchall("SELECT id FROM lookup_input") == [(1,)]
+    print("ok: installed package enforces REMOVE, KILL, RETRY, NOTIFY, and policy composition")
     return 0
 
 

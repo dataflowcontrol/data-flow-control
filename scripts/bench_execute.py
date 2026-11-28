@@ -31,15 +31,13 @@ def bench_fixture(name: str, sql: str, policies: list[Policy]) -> None:
     rewritten = conn.transform_query(sql)
     print(f"\n=== {name} ===")
     print(f"rewritten bytes: {len(rewritten)}")
-    timed(f"{name} execute", lambda: conn.execute(rewritten).fetchall())
+    timed(f"{name} execute", lambda: conn.fetchall(rewritten))
 
 
 def main() -> None:
     timed(
         "no policies",
-        lambda: dfc(duckdb.connect())
-        .execute("SELECT id, amount FROM orders WHERE amount > 0")
-        .fetchall(),
+        lambda: dfc(duckdb.connect()).fetchall("SELECT id, amount FROM orders WHERE amount > 0"),
     )
 
     conn_many = dfc(duckdb.connect())
@@ -56,7 +54,7 @@ def main() -> None:
         )
     timed(
         "no candidates (200 unrelated policies)",
-        lambda: conn_many.execute("SELECT id, amount FROM orders WHERE amount > 0").fetchall(),
+        lambda: conn_many.fetchall("SELECT id, amount FROM orders WHERE amount > 0"),
     )
 
     conn_one = dfc(duckdb.connect())
@@ -71,7 +69,7 @@ def main() -> None:
     )
     timed(
         "one candidate",
-        lambda: conn_one.execute("SELECT id, amount FROM orders WHERE amount > 0").fetchall(),
+        lambda: conn_one.fetchall("SELECT id, amount FROM orders WHERE amount > 0"),
     )
 
     scan_sql = (FIXTURES / "scan_remove.sql").read_text()

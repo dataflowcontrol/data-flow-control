@@ -22,7 +22,7 @@ def test_retry_union_keeps_quoted_output_identifier(operator, label):
             )
         )
         quoted = '"' + label.replace('"', '""') + '"'
-        cursor = conn.execute(f"SELECT x AS {quoted} FROM a {operator} SELECT x FROM b")
+        cursor = conn.execute(f"SELECT x AS {quoted} FROM a {operator} SELECT x FROM b").sql_result
         assert [column[0] for column in cursor.description] == [label]
         assert sorted(cursor.fetchall()) == (
             [(1,), (2,)] if operator == "UNION" else [(1,), (1,), (2,)]
@@ -51,7 +51,7 @@ def test_retry_union_keeps_implicit_output_label(operator, projection):
                 retry_message="positive required",
             )
         )
-        cursor = conn.execute(query)
+        cursor = conn.execute(query).sql_result
         assert [column[0] for column in cursor.description] == expected_names
         assert sorted(cursor.fetchall()) == expected_rows
     finally:

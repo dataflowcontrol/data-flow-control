@@ -29,9 +29,10 @@ use super::applicability::{ScopePlanDiagnostics, resolve_scope_policies};
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PolicyResolutionAction {
-    Retry {
+    Message {
         filter: Expr,
         policy_index: usize,
+        notify: bool,
     },
     Filter {
         filter: Expr,
@@ -65,9 +66,10 @@ pub(crate) fn action_for_resolution(
     policy_index: usize,
 ) -> Result<PolicyResolutionAction, crate::diagnostics::RewriteError> {
     match on_fail {
-        Resolution::Retry(_) => Ok(PolicyResolutionAction::Retry {
+        Resolution::Retry(_) | Resolution::Notify(_) => Ok(PolicyResolutionAction::Message {
             filter,
             policy_index,
+            notify: matches!(on_fail, Resolution::Notify(_)),
         }),
         Resolution::Remove => Ok(PolicyResolutionAction::Filter {
             filter,
@@ -202,7 +204,7 @@ pub(crate) fn build_policy_resolution_actions(
             expr = and_expr(guard, expr);
         }
         let mut action = action_for_resolution(expr, on_fail, description.clone(), policy, index)?;
-        if let PolicyResolutionAction::Retry { policy_index, .. } = &mut action {
+        if let PolicyResolutionAction::Message { policy_index, .. } = &mut action {
             *policy_index = store.original_policy_index(index).unwrap_or(index);
         }
         actions.push(action);
@@ -275,7 +277,7 @@ pub(crate) fn apply_policy_resolution_actions(
             {
                 1
             }
-            PolicyResolutionAction::Retry { .. } => 2,
+            PolicyResolutionAction::Message { .. } => 2,
             PolicyResolutionAction::TupleUdf { .. } => 3,
             PolicyResolutionAction::RelationUdf { .. } => 4,
             PolicyResolutionAction::Ui { .. } => 5,
@@ -295,7 +297,9 @@ pub(crate) fn apply_policy_resolution_actions(
 
     for action in actions {
         match action {
-            PolicyResolutionAction::Retry { .. } => unreachable!("retry routed to joint stage"),
+            PolicyResolutionAction::Message { .. } => {
+                unreachable!("message resolution routed to joint stage")
+            }
             PolicyResolutionAction::Filter { filter, .. } => {
                 add_filter(select, filter.clone(), is_aggregation)?;
             }

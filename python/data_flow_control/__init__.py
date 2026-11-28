@@ -1,7 +1,7 @@
 from ._passant import PassantRewriteError
 from .connection import dfc
 from .dialect import Dialect
-from .errors import RetryFailure, RetryViolation
+from .errors import ExecutionOutcome, PolicyMessage, RetryFailure, RetryViolation
 from .options import RewriteOptions, UiUpdateMode
 from .policy import Policy, Resolution
 from .ui import UiViolationEvent
@@ -10,6 +10,8 @@ __all__ = [
     "Dialect",
     "PassantRewriteError",
     "Policy",
+    "PolicyMessage",
+    "ExecutionOutcome",
     "Resolution",
     "RetryFailure",
     "RetryViolation",
