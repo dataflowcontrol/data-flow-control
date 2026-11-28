@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- **Python API change:** `Connection.execute()` returns an `ExecutionOutcome`
+  with `status`, `sql_result`, and `messages`, not a bare backend cursor. RETRY
+  returns `status="retry"` and no SQL result; KILL and unexpected failures still
+  raise. `fetchall()` and `fetchone()` preserve row results and raise
+  `RetryViolation` if the statement is rejected.
+- Support `ON FAIL NOTIFY('message')` on DuckDB tool input sinks. Evaluate
+  before dispatch and attach the result's notices only after successful tool
+  execution. RETRY suppresses NOTIFY if both policies fail.
+
 ## 0.2.4
 
 - Validate physical relations referenced by policy CONSTRAINT subqueries at registration.
