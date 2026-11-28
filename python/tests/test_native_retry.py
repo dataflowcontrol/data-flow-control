@@ -28,7 +28,7 @@ def test_exact_pgn_message_roundtrip(message):
         conn.register_policy(policy)
         assert conn.policies()[0].retry_message == message
         with pytest.raises(RetryViolation) as caught:
-            conn.execute("INSERT INTO target SELECT -1")
+            conn.fetchall("INSERT INTO target SELECT -1")
         assert caught.value.message == str(caught.value) == message
         assert caught.value.failures[0].policy.retry_message == message
         assert raw.execute("SELECT * FROM target").fetchall() == []
@@ -74,7 +74,7 @@ def test_exact_actual_failures_and_one_atomic_statement(monkeypatch):
 
         monkeypatch.setattr(conn.adapter, "execute", spy)
         with pytest.raises(RetryViolation) as caught:
-            conn.execute("INSERT INTO target SELECT x FROM source")
+            conn.fetchall("INSERT INTO target SELECT x FROM source")
         assert caught.value.messages == ["actual A", "actual B"]
         assert [f.policy_index for f in caught.value.failures] == [1, 2]
         assert len(submitted) == 1
@@ -108,7 +108,7 @@ def test_policy_identity_survives_tombstone_and_backend_error_is_not_retry():
         assert conn.delete_policy(description="delete me")
         assert conn.planner.policy_by_index(0) is None
         with pytest.raises(RetryViolation) as caught:
-            conn.execute("INSERT INTO target SELECT -1")
+            conn.fetchall("INSERT INTO target SELECT -1")
         assert caught.value.policy_index == 1
         assert caught.value.policy.retry_message == "exact"
         with pytest.raises(Exception) as backend:
@@ -194,7 +194,7 @@ def test_equal_constraints_preserve_distinct_policy_identities(second_message):
                 )
             )
         with pytest.raises(RetryViolation) as caught:
-            conn.execute("INSERT INTO target SELECT -1")
+            conn.fetchall("INSERT INTO target SELECT -1")
         assert [failure.policy_index for failure in caught.value.failures] == [0, 1]
         assert caught.value.messages == ["same", second_message]
         assert raw.execute("SELECT * FROM target").fetchall() == []

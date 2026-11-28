@@ -44,7 +44,6 @@ class ToolUseDatabase:
         policies: list[Policy] | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self._async_lock: Any | None = None
         self.direct_tool_mode = parse_direct_tool_mode(direct_tool_mode)
         self.specs = specs
         self.spec_by_name = {spec.name: spec for spec in specs}

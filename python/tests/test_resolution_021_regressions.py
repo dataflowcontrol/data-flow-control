@@ -171,7 +171,7 @@ def test_retry_output_null_predicate_on_nonnull_json_string(engine, test, fails)
     query = "SELECT '{\"k\":1}' AS payload FROM dfc021_a WHERE x > 0"
     if fails:
         with pytest.raises(RetryViolation) as exc:
-            engine.execute(query)
+            engine.fetchall(query)
         assert exc.value.messages == ["exact payload feedback"]
     else:
         assert engine.fetchall(query) == [('{"k":1}',)]

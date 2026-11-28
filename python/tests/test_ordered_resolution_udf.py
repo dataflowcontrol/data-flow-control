@@ -85,7 +85,7 @@ def test_higher_retry_aborts_before_any_ordered_repair_effect():
             )
         )
         with pytest.raises(RetryViolation, match="stop first"):
-            conn.execute("SELECT x FROM source")
+            conn.fetchall("SELECT x FROM source")
         assert calls == []
     finally:
         conn.close()
@@ -130,7 +130,7 @@ def test_mixed_relation_tuple_order_preserves_original_relation_signal(
                     udf_name=name,
                 )
             )
-        assert conn.execute("SELECT x FROM source").fetchall() == [(1,)]
+        assert conn.execute("SELECT x FROM source").sql_result.fetchall() == [(1,)]
         effects = {"repair": ("repair", 0), "gate": ("gate", not relation_originally_passes)}
         # Legacy relation protocol includes a false callback; that is not a
         # newly selected repair and must not be confused with predicate reruns.
@@ -164,7 +164,7 @@ def test_tuple_dropping_every_row_preserves_legacy_empty_relation_callback_skip(
                     sources=["source"], constraint="source.x > 0", on_fail=resolution, udf_name=name
                 )
             )
-        assert conn.execute("SELECT x FROM source").fetchall() == []
+        assert conn.execute("SELECT x FROM source").sql_result.fetchall() == []
         # Original relation failure is fixed, but its input relation is empty
         # after the drop. Keep the existing empty-input callback protocol.
         assert calls == [("drop", 0)]

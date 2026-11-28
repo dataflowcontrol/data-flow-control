@@ -57,7 +57,7 @@ def test_non_splittable_retry_collects_all_actual_failures_across_scopes(placeme
     add_policy(conn, "b", "b.x > 0", message=" B's exact message ☃\n")
     add_policy(conn, "a", "a.x > 0", message="A failed")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute(f"INSERT INTO target {query}")
+        conn.fetchall(f"INSERT INTO target {query}")
     assert_failures(caught.value, [(0, " B's exact message ☃\n"), (1, "A failed")])
     assert caught.value.message is None
     assert target_rows(raw) == []
@@ -86,7 +86,7 @@ def test_same_policy_identity_in_multiple_branches_is_reported_once(placement_db
     raw.execute("INSERT INTO a VALUES (-1), (-2)")
     add_policy(conn, "a", "a.x > 0", message="One policy, multiple branches")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("INSERT INTO target SELECT x FROM a UNION ALL SELECT x FROM a")
+        conn.fetchall("INSERT INTO target SELECT x FROM a UNION ALL SELECT x FROM a")
     assert_failures(caught.value, [(0, "One policy, multiple branches")])
     assert target_rows(raw) == []
 
@@ -117,7 +117,7 @@ def test_deferred_policy_retains_nonprojected_source_attribute(placement_db):
     add_policy(conn, "a", "a.allowed", message="A hidden attribute failed")
     add_policy(conn, "b", "b.allowed", message="B hidden attribute failed")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("INSERT INTO target SELECT x FROM a UNION ALL SELECT x FROM b")
+        conn.fetchall("INSERT INTO target SELECT x FROM a UNION ALL SELECT x FROM b")
     assert_failures(
         caught.value, [(0, "A hidden attribute failed"), (1, "B hidden attribute failed")]
     )
@@ -179,7 +179,7 @@ def test_remove_filters_then_retry_checks_survivors(
         add_policy(conn, table, constraint, resolution, message)
     if surviving_failure:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute("INSERT INTO target SELECT x FROM a")
+            conn.fetchall("INSERT INTO target SELECT x FROM a")
         retry_id = 0 if register_retry_first else 1
         assert_failures(caught.value, [(retry_id, "Surviving negative value")])
         assert target_rows(raw) == []
@@ -203,7 +203,7 @@ def test_cross_scope_remove_filters_before_retry(placement_db, surviving_failure
     )
     if surviving_failure:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "B negative on surviving result")])
     else:
         conn.execute(sql)
@@ -243,7 +243,7 @@ def test_retry_precedes_lower_priority_udf_without_invoking_it(
         else "SELECT x FROM a"
     )
     with pytest.raises(RetryViolation) as caught:
-        conn.execute(f"INSERT INTO target {query}")
+        conn.fetchall(f"INSERT INTO target {query}")
     assert_failures(caught.value, [(1, "Retry before any repair effect")])
     assert effects == []
     assert target_rows(raw) == []
@@ -375,7 +375,7 @@ def test_hidden_source_attribute_survives_transparent_cte_projection(placement_d
     raw.execute("INSERT INTO a VALUES (1, false)")
     add_policy(conn, "a", "a.allowed", message="Hidden source flag is false")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("INSERT INTO target WITH aa AS (SELECT x FROM a) SELECT x FROM aa")
+        conn.fetchall("INSERT INTO target WITH aa AS (SELECT x FROM a) SELECT x FROM aa")
     assert_failures(caught.value, [(0, "Hidden source flag is false")])
     assert target_rows(raw) == []
 
@@ -391,7 +391,7 @@ def test_cte_explicit_column_rename_preserves_policy_lineage(placement_db, outer
         assert target_rows(raw) == [(1,)]
     else:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "Original source must be positive")])
         assert target_rows(raw) == []
 
@@ -410,7 +410,7 @@ def test_computed_cte_projection_is_not_substituted_for_original_source_value(
         assert target_rows(raw) == [(-1,)]
     else:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "Check source, not negated output")])
         assert target_rows(raw) == []
 
@@ -421,7 +421,7 @@ def test_quoted_hidden_attribute_and_cte_alias_keep_source_identity(placement_db
     raw.execute("INSERT INTO a VALUES (1, false)")
     add_policy(conn, "a", 'a."policy flag"', message="Quoted source flag failed")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute(
+        conn.fetchall(
             'INSERT INTO target WITH "cte with space" AS (SELECT x FROM a) '
             'SELECT x FROM "cte with space"'
         )
@@ -441,7 +441,7 @@ def test_cte_hidden_policy_metadata_does_not_leak_through_star(placement_db, all
         assert target_rows(raw) == [(7,)]
     else:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "Hidden policy flag failed")])
         assert target_rows(raw) == []
 
@@ -523,7 +523,7 @@ def test_absent_source_values_applicability_distinguishes_required(placement_db,
         # Relevant VALUES enforcement is not silently bypassed. A supported
         # native rejection or explicit staging diagnostic is acceptable here.
         with pytest.raises((PassantRewriteError, RetryViolation)):
-            conn.execute("INSERT INTO target VALUES (1)")
+            conn.fetchall("INSERT INTO target VALUES (1)")
         assert target_rows(raw) == []
     else:
         conn.execute("INSERT INTO target VALUES (1)")
@@ -568,7 +568,7 @@ def test_unrelated_repeated_table_does_not_block_protected_source_lineage(
         error = RetryViolation if resolution is Resolution.RETRY else Exception
         message = "Protected A failed" if resolution is Resolution.RETRY else KILL_MESSAGE
         with pytest.raises(error, match=message):
-            conn.execute(f"INSERT INTO target {query}")
+            conn.fetchall(f"INSERT INTO target {query}")
         assert target_rows(raw) == []
     else:
         conn.execute(f"INSERT INTO target {query}")
@@ -614,7 +614,7 @@ def test_union_all_distinguishes_real_null_from_absent_source_padding(placement_
     sql = "INSERT INTO target SELECT x FROM a UNION ALL SELECT x FROM b"
     if allowed is None:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "Actual A flag must be true")])
         assert target_rows(raw) == []
     else:
@@ -652,7 +652,7 @@ def test_union_all_branch_and_outer_limits_define_actual_policy_candidates(
     add_policy(conn, "a", "a.x > 0", message="Retained negative A")
     if expected is None:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(f"INSERT INTO target {query}")
+            conn.fetchall(f"INSERT INTO target {query}")
         assert_failures(caught.value, [(0, "Retained negative A")])
         assert target_rows(raw) == []
     else:
@@ -675,7 +675,7 @@ def test_nested_and_chained_union_all_preserves_source_applicability(placement_d
     add_policy(conn, "b", "b.x > 0", message="B failure first by ID")
     add_policy(conn, "a", "a.x > 0", message="A failure second by ID")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute(f"INSERT INTO target {query}")
+        conn.fetchall(f"INSERT INTO target {query}")
     assert_failures(caught.value, [(0, "B failure first by ID"), (1, "A failure second by ID")])
     assert target_rows(raw) == []
 
@@ -702,7 +702,7 @@ def test_union_all_remove_one_arm_does_not_hide_retry_in_surviving_other_arm(pla
     add_policy(conn, "a", "a.x > 0", message="Removed A must not report")
     add_policy(conn, "a", "a.x > 0", Resolution.REMOVE)
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("INSERT INTO target SELECT x FROM a UNION ALL SELECT x FROM b")
+        conn.fetchall("INSERT INTO target SELECT x FROM a UNION ALL SELECT x FROM b")
     assert_failures(caught.value, [(0, "B still fails after removing A")])
     assert target_rows(raw) == []
 
@@ -727,7 +727,7 @@ def test_union_all_required_source_preserves_existing_sink_scoped_applicability(
     sql = "INSERT INTO target SELECT x FROM a UNION ALL SELECT x FROM b"
     if declared_sink:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "Declared sink requires A provenance")])
         assert target_rows(raw) == []
     else:
@@ -764,7 +764,7 @@ def test_terminal_union_distinct_scalar_policy_rejects_nonunique_hidden_values(
     raw.execute("INSERT INTO b VALUES (3)")
     add_policy(conn, "a", constraint, message="Scalar source value must be unique")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("INSERT INTO target SELECT 7 AS x FROM a UNION SELECT 7 AS x FROM b")
+        conn.fetchall("INSERT INTO target SELECT 7 AS x FROM a UNION SELECT 7 AS x FROM b")
     assert_failures(caught.value, [(0, "Scalar source value must be unique")])
     assert target_rows(raw) == []
 
@@ -791,7 +791,7 @@ def test_terminal_union_distinct_distinguishes_present_null_from_absent_source_p
     sql = "INSERT INTO target SELECT 7 AS x FROM a UNION SELECT 7 AS x FROM b"
     if present_null:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "A must have one non-NULL scalar value")])
         assert target_rows(raw) == []
     else:
@@ -816,7 +816,7 @@ def test_terminal_union_distinct_returns_each_actual_scalar_uniqueness_failure(p
     add_policy(conn, "b", "b.x > 0", message=" B's distinct failure ☃ ")
     add_policy(conn, "a", "a.x > 0", message="A's distinct failure")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("INSERT INTO target SELECT 7 AS x FROM a UNION SELECT 7 AS x FROM b")
+        conn.fetchall("INSERT INTO target SELECT 7 AS x FROM a UNION SELECT 7 AS x FROM b")
     assert_failures(caught.value, [(0, " B's distinct failure ☃ "), (1, "A's distinct failure")])
     assert target_rows(raw) == []
 
@@ -855,7 +855,7 @@ def test_union_sink_policy_uses_explicit_insert_target_column_order(
     else:
         # Positive first projection values are right_value, not left_value.
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "Left target column must be positive")])
         assert raw.execute("SELECT * FROM target2").fetchall() == []
 
@@ -886,7 +886,7 @@ def test_terminal_union_distinct_aggregates_preserve_present_source_multiset(
         assert target_rows(raw) == [(7,)]
     else:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(sql)
+            conn.fetchall(sql)
         assert_failures(caught.value, [(0, "Check only actual A contributions")])
         assert target_rows(raw) == []
 
@@ -919,7 +919,7 @@ def test_root_select_distinct_preserves_raw_contributors_before_policy_evaluatio
         assert [column[0] for column in cursor.description] == ["x"]
     else:
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(f"INSERT INTO target {query}")
+            conn.fetchall(f"INSERT INTO target {query}")
         assert_failures(caught.value, [(0, "Evaluate all contributors of the distinct row")])
         assert target_rows(raw) == []
 
@@ -965,6 +965,6 @@ def test_scalar_uniqueness_is_a_precondition_on_the_entire_policy(placement_db, 
     raw.execute("INSERT INTO a VALUES (1), (2)")
     add_policy(conn, "a", constraint, message="Whole-policy uniqueness required")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("INSERT INTO target SELECT DISTINCT 7 AS x FROM a")
+        conn.fetchall("INSERT INTO target SELECT DISTINCT 7 AS x FROM a")
     assert_failures(caught.value, [(0, "Whole-policy uniqueness required")])
     assert target_rows(raw) == []

@@ -55,7 +55,7 @@ class DuckDBAdapter:
         result, _ = self._execute(sql, params, collect_notices=False)
         return result
 
-    def _execute_with_notifications(self, sql: str, params: Any = None):
+    def _execute_collecting_notices(self, sql: str, params: Any = None):
         return self._execute(sql, params, collect_notices=True)
 
     def _execute(self, sql: str, params: Any, *, collect_notices: bool):
@@ -147,7 +147,7 @@ class DuckDBAdapter:
 
             def notify_many(policy_ids: str) -> bool:
                 if not state["active"] or state["notices"] is None:
-                    raise RuntimeError("Native NOTIFY requires execute_with_notifications")
+                    raise RuntimeError("Native NOTIFY requires Connection.execute()")
                 parts = policy_ids.split(",") if isinstance(policy_ids, str) else []
                 if not parts or any(
                     not part or not part.isascii() or not part.isdigit() for part in parts

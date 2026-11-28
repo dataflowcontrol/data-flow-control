@@ -44,7 +44,7 @@ def test_intersect_legacy_multisource_remove_retains_two_and_three(intersect_db)
         "MAX(foo.id) > 1 AND MAX(bar.id) > 1",
         resolution=Resolution.REMOVE,
     )
-    cursor = conn.execute("SELECT id FROM foo INTERSECT SELECT id FROM bar ORDER BY id")
+    cursor = conn.execute("SELECT id FROM foo INTERSECT SELECT id FROM bar ORDER BY id").sql_result
     assert [column[0] for column in cursor.description] == ["id"]
     assert cursor.fetchall() == [(2,), (3,)]
 
@@ -55,7 +55,9 @@ def test_intersect_duplicates_do_not_change_public_schema_or_cardinality(interse
         "INSERT INTO foo VALUES (1),(1),(2),(3); INSERT INTO bar VALUES (1),(1),(1),(2),(4)"
     )
     register(conn, ["foo", "bar"], "MIN(foo.id) > 0 AND MAX(bar.id) > 0")
-    cursor = conn.execute('SELECT id AS "Visible Key" FROM foo INTERSECT SELECT id FROM bar')
+    cursor = conn.execute(
+        'SELECT id AS "Visible Key" FROM foo INTERSECT SELECT id FROM bar'
+    ).sql_result
     assert [column[0] for column in cursor.description] == ["Visible Key"]
     assert sorted(cursor.fetchall()) == [(1,), (2,)]
 
@@ -66,7 +68,7 @@ def test_intersect_null_visible_keys_match_null_safely(intersect_db):
     register(conn, ["foo", "bar"], "MIN(foo.id) = 1 AND MAX(bar.id) = 4")
     cursor = conn.execute(
         'SELECT NULL::INTEGER AS "Nullable Key" FROM foo INTERSECT SELECT NULL::INTEGER FROM bar'
-    )
+    ).sql_result
     assert [column[0] for column in cursor.description] == ["Nullable Key"]
     assert cursor.fetchall() == [(None,)]
 
@@ -75,14 +77,18 @@ def test_intersect_unmatched_source_rows_do_not_trigger_retry(intersect_db):
     raw, conn = intersect_db
     raw.execute("INSERT INTO foo VALUES (-1),(2); INSERT INTO bar VALUES (2),(3)")
     register(conn, ["foo"], "MIN(foo.id) > 0", message="unmatched row is not a contributor")
-    assert conn.execute("SELECT id FROM foo INTERSECT SELECT id FROM bar").fetchall() == [(2,)]
+    assert conn.execute(
+        "SELECT id FROM foo INTERSECT SELECT id FROM bar"
+    ).sql_result.fetchall() == [(2,)]
 
 
 def test_intersect_source_applicability_requires_each_declared_source(intersect_db):
     raw, conn = intersect_db
     raw.execute("INSERT INTO foo VALUES (2); INSERT INTO bar VALUES (2)")
     register(conn, ["foo", "absent"], "MAX(foo.id) < 0", message="inapplicable without absent")
-    assert conn.execute("SELECT id FROM foo INTERSECT SELECT id FROM bar").fetchall() == [(2,)]
+    assert conn.execute(
+        "SELECT id FROM foo INTERSECT SELECT id FROM bar"
+    ).sql_result.fetchall() == [(2,)]
 
 
 @pytest.mark.parametrize(
@@ -113,7 +119,9 @@ def test_intersect_retry_collects_actual_ids_and_insert_is_atomic(
 
     monkeypatch.setattr(conn.adapter, "execute", spy)
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("INSERT INTO target SELECT 7 AS id FROM foo INTERSECT SELECT 7 AS id FROM bar")
+        conn.fetchall(
+            "INSERT INTO target SELECT 7 AS id FROM foo INTERSECT SELECT 7 AS id FROM bar"
+        )
     assert [failure.policy_index for failure in caught.value.failures] == expected_ids
     messages = {0: " B's exact message ☃\n", 2: "A failed"}
     assert caught.value.messages == [messages[index] for index in expected_ids]
@@ -126,7 +134,7 @@ def test_intersect_scalar_hidden_source_value_still_requires_uniqueness(intersec
     raw.execute("INSERT INTO foo VALUES (1),(2); INSERT INTO bar VALUES (3)")
     register(conn, ["foo"], "foo.id > 0", message="ambiguous source value")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("SELECT 7 AS id FROM foo INTERSECT SELECT 7 AS id FROM bar")
+        conn.fetchall("SELECT 7 AS id FROM foo INTERSECT SELECT 7 AS id FROM bar")
     assert caught.value.messages == ["ambiguous source value"]
 
 
@@ -161,7 +169,9 @@ def test_intersect_explicit_distinct_preserves_minmax_hidden_evidence(intersect_
     raw, conn = intersect_db
     raw.execute("INSERT INTO foo VALUES (1),(2); INSERT INTO bar VALUES (3),(4)")
     register(conn, ["foo", "bar"], "MIN(foo.id) = 1 AND MAX(bar.id) = 4")
-    cursor = conn.execute("SELECT 7 AS id FROM foo INTERSECT DISTINCT SELECT 7 AS id FROM bar")
+    cursor = conn.execute(
+        "SELECT 7 AS id FROM foo INTERSECT DISTINCT SELECT 7 AS id FROM bar"
+    ).sql_result
     assert [column[0] for column in cursor.description] == ["id"]
     assert cursor.fetchall() == [(7,)]
 
@@ -171,7 +181,7 @@ def test_intersect_actual_null_source_value_is_not_absent_provenance(intersect_d
     raw.execute("INSERT INTO foo VALUES (NULL); INSERT INTO bar VALUES (1)")
     register(conn, ["foo"], "foo.id > 0", message="present NULL fails")
     with pytest.raises(RetryViolation) as caught:
-        conn.execute("SELECT 7 AS id FROM foo INTERSECT SELECT 7 AS id FROM bar")
+        conn.fetchall("SELECT 7 AS id FROM foo INTERSECT SELECT 7 AS id FROM bar")
     assert caught.value.messages == ["present NULL fails"]
 
 
@@ -191,7 +201,7 @@ def test_intersect_preserves_set_operation_common_public_type(text_value):
             ["numbers", "strings"],
             "MAX(numbers.k) > 0 AND MAX(strings.k) > '0'",
         )
-        actual = conn.execute(sql)
+        actual = conn.execute(sql).sql_result
         assert actual.description == expected_schema
         assert actual.fetchall() == expected
 

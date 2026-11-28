@@ -1,7 +1,7 @@
 """Native DuckDB NOTIFY through the same tool entry point as RETRY."""
 
 import pytest
-from data_flow_control import Policy, PolicyNotice, Resolution
+from data_flow_control import ExecutionOutcome, Policy, PolicyMessage, Resolution
 from data_flow_control.tools import RetryToolRunner, ToolSpec, ToolUseDatabase
 
 
@@ -93,19 +93,25 @@ def test_kill_and_remove_do_not_deliver_pending_notice(search):
     assert calls == []
 
 
-def test_statement_transport_requires_opt_in_and_does_not_dispatch_tool(search):
+def test_execute_returns_pending_notifications_without_dispatching_tool(search):
     db, calls = search
     rule = policy("FALSE", "NOTIFY", "Don''t silently drop this message.")
     assert rule.on_fail is Resolution.NOTIFY
     assert rule.on_fail_label == "NOTIFY('Don''t silently drop this message.')"
     db.register_policy(rule)
     insert = "INSERT INTO SearchInput(query) SELECT 'x'"
-    with pytest.raises(Exception, match="NOTIFY requires execute_with_notifications"):
-        db.conn.execute(insert)
+    with pytest.raises(Exception, match="NOTIFY requires Connection.execute"):
+        db.conn.fetchall(insert)
     assert db.conn.fetchall("SELECT query FROM SearchInput") == []
-    _, notices = db.conn.execute_with_notifications(insert)
-    assert notices == (PolicyNotice(0, "Don't silently drop this message."),)
-    assert db.conn.execute_with_notifications("SELECT query FROM SearchInput")[1] == ()
+    outcome = db.conn.execute(insert)
+    assert isinstance(outcome, ExecutionOutcome)
+    assert outcome.status == "allowed"
+    assert outcome.sql_result is not None
+    assert outcome.messages == (PolicyMessage(0, "Don't silently drop this message.", rule),)
+    next_ = db.conn.execute("SELECT query FROM SearchInput")
+    assert next_.status == "allowed"
+    assert next_.sql_result.fetchall() == [("x",)]
+    assert next_.messages == ()
     assert calls == []
 
 
@@ -132,5 +138,23 @@ def test_statement_rejects_values_for_notify_sink(search):
     db, calls = search
     db.register_policy(policy("FALSE", "NOTIFY", "Use the full document"))
     with pytest.raises(PassantRewriteError, match="NOTIFY requires DuckDB INSERT SELECT"):
-        db.conn.execute_with_notifications("INSERT INTO SearchInput(query) VALUES ('x')")
+        db.conn.execute("INSERT INTO SearchInput(query) VALUES ('x')")
+    assert calls == []
+
+
+def test_execute_returns_only_retry_and_never_commits_rejected_insert(search):
+    from data_flow_control import RetryViolation
+
+    db, calls = search
+    db.register_policy(policy("FALSE", "NOTIFY", "Not after a rejected call"))
+    retry = policy("FALSE", "RETRY", "Don't allow this call.".replace("'", "''"))
+    db.register_policy(retry)
+    insert = "INSERT INTO SearchInput(query) SELECT 'blocked'"
+    outcome = db.conn.execute(insert)
+    assert outcome == ExecutionOutcome(
+        "retry", None, (PolicyMessage(1, "Don't allow this call.", retry),)
+    )
+    with pytest.raises(RetryViolation, match="Don't allow this call"):
+        db.conn.fetchone(insert)
+    assert db.conn.fetchall("SELECT query FROM SearchInput") == []
     assert calls == []

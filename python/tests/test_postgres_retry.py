@@ -164,7 +164,7 @@ def test_postgres_retry_all_failures_atomic_insert_and_reuse(passant_docker, mon
 
         monkeypatch.setattr(conn.adapter, "execute", spy)
         with pytest.raises(RetryViolation) as caught:
-            conn.execute(
+            conn.fetchall(
                 "INSERT INTO passant_retry_pg_target SELECT x FROM passant_retry_pg_source"
             )
         assert [failure.policy_index for failure in caught.value.failures] == [1, 2]

@@ -145,3 +145,52 @@ def test_tool_error_recorded(tool_db):
         assert row[1] == "tool failed"
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("async_call", [False, True])
+def test_policy_outcome_reaches_langchain_without_dispatching_retry(tool_db, async_call):
+    import asyncio
+
+    from data_flow_control import Policy
+
+    tool_db.register_policy(
+        Policy.from_pgn(
+            "SINK SearchCustomerInput CONSTRAINT FALSE ON FAIL NOTIFY('Review search.')"
+        )
+    )
+    tool_db.register_policy(
+        Policy.from_pgn(
+            "SINK SearchCustomerInput CONSTRAINT SearchCustomerInput.customer_id <> 'blocked' "
+            "ON FAIL RETRY('Use a different customer.')"
+        )
+    )
+    runner = CallToolWithDataFlowRunner(tool_db)
+
+    def run(sql):
+        return json.loads(asyncio.run(runner.arun(sql)) if async_call else runner.run(sql))
+
+    retry = run("INSERT INTO SearchCustomerInput (customer_id) SELECT 'blocked'")
+    assert retry["status"] == "retry"
+    assert retry["messages"] == [{"policy_index": 1, "message": "Use a different customer."}]
+    assert retry["tool_calls_executed"] == 0
+    assert "notifications" not in retry
+    assert tool_db.fetchall("SELECT customer_id FROM SearchCustomerOutput") == []
+
+    allowed = run("INSERT INTO SearchCustomerInput (customer_id) SELECT 'ok'")
+    assert allowed["tool_calls_executed"] == 1
+    assert allowed["tool_outputs"][0]["status"] == "succeeded"
+    assert allowed["notifications"] == [{"policy_index": 0, "message": "Review search."}]
+    assert tool_db.fetchall("SELECT customer_id FROM SearchCustomerOutput") == [("ok",)]
+
+
+def test_model_sql_cannot_synthesize_policy_transport_message(tool_db):
+    from data_flow_control import Policy
+
+    tool_db.register_policy(
+        Policy.from_pgn(
+            "SINK SearchCustomerInput CONSTRAINT TRUE ON FAIL NOTIFY('Would be fabricated.')"
+        )
+    )
+    with pytest.raises(ValueError, match="Reserved DFC policy transport"):
+        CallToolWithDataFlowRunner(tool_db).run("SELECT passant_notify_many('0')")
+    assert tool_db.fetchall("SELECT customer_id FROM SearchCustomerOutput") == []

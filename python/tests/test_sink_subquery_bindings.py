@@ -38,7 +38,7 @@ def test_sink_reference_inside_subquery_allows_and_retries(constraint):
     with conn:
         conn.execute("INSERT INTO target SELECT 1")
         with pytest.raises(RetryViolation, match="predicate rejected"):
-            conn.execute("INSERT INTO target SELECT 2")
+            conn.fetchall("INSERT INTO target SELECT 2")
         assert raw.execute("SELECT * FROM target").fetchall() == [(1,)]
 
 
@@ -64,7 +64,7 @@ def test_inner_aliases_do_not_capture_sink_references(constraint):
     with conn:
         conn.execute("INSERT INTO target SELECT 1")
         with pytest.raises(RetryViolation, match="predicate rejected"):
-            conn.execute("INSERT INTO target SELECT 2")
+            conn.fetchall("INSERT INTO target SELECT 2")
         assert raw.execute("SELECT * FROM target").fetchall() == [(1,)]
 
 
@@ -83,7 +83,7 @@ def test_not_exists_recipient_counterexample_with_quoted_sink_field(cc, bcc, rej
     raw.execute("CREATE TABLE recipients(email VARCHAR)")
     raw.execute("INSERT INTO recipients VALUES ('allowed@example.test')")
     policy = Policy.from_pgn(
-        'SINK target AS i DIMENSION recipients AS d CONSTRAINT NOT EXISTS ('
+        "SINK target AS i DIMENSION recipients AS d CONSTRAINT NOT EXISTS ("
         "SELECT 1 FROM unnest(string_split(lower(coalesce(i.\"to\", '') || ',' || "
         "coalesce(i.cc, '') || ',' || coalesce(i.bcc, '')), ',')) AS r(address) "
         "WHERE trim(r.address) <> '' AND NOT EXISTS "
@@ -92,6 +92,7 @@ def test_not_exists_recipient_counterexample_with_quoted_sink_field(cc, bcc, rej
     )
     with dfc(raw) as conn:
         conn.register_policy(policy)
+
         def literal(value):
             return "NULL" if value is None else "'" + value.replace("'", "''") + "'"
 
@@ -101,7 +102,7 @@ def test_not_exists_recipient_counterexample_with_quoted_sink_field(cc, bcc, rej
         )
         if rejected:
             with pytest.raises(RetryViolation, match="unauthorized recipient"):
-                conn.execute(sql)
+                conn.fetchall(sql)
             assert raw.execute("SELECT * FROM target").fetchall() == []
         else:
             conn.execute(sql)
@@ -112,9 +113,7 @@ def test_not_exists_recipient_counterexample_with_quoted_sink_field(cc, bcc, rej
 
 @pytest.mark.parametrize("projection", ["x", "s.x"])
 def test_nested_policy_scope_rejects_potential_projection_capture(projection):
-    raw, conn = _connection(
-        "EXISTS (SELECT 1 FROM lookup AS s WHERE i.x = s.x)", dimension=True
-    )
+    raw, conn = _connection("EXISTS (SELECT 1 FROM lookup AS s WHERE i.x = s.x)", dimension=True)
     with conn:
         # Replacing i.x with bare x or s.x would accidentally bind lookup's x=9,
         # allowing this x=1 input. Until alpha-renaming/materialization is available,
@@ -131,7 +130,7 @@ def test_qualified_outer_projection_is_preserved_inside_nested_lookup():
     with conn:
         conn.execute("INSERT INTO target SELECT s.x FROM (SELECT 1 AS x) AS s")
         with pytest.raises(RetryViolation, match="predicate rejected"):
-            conn.execute("INSERT INTO target SELECT s.x FROM (SELECT 2 AS x) AS s")
+            conn.fetchall("INSERT INTO target SELECT s.x FROM (SELECT 2 AS x) AS s")
         assert raw.execute("SELECT * FROM target").fetchall() == [(1,)]
 
 
@@ -148,5 +147,5 @@ def test_unaliased_table_function_qualifier_shadows_same_named_sink_alias():
         )
         conn.execute("INSERT INTO target SELECT 1")
         with pytest.raises(RetryViolation, match="predicate rejected"):
-            conn.execute("INSERT INTO target SELECT 2")
+            conn.fetchall("INSERT INTO target SELECT 2")
         assert raw.execute("SELECT * FROM target").fetchall() == [(1,)]
