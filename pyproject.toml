@@ -1,6 +1,6 @@
 [project]
 name = "data-flow-control"
-version = "0.3.0"
+version = "0.3.1"
 description = "Rust-backed Data Flow Control rewrite engine"
 license = "MIT"
 license-files = ["LICENSE"]
