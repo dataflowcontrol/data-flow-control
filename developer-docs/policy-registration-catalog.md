@@ -46,13 +46,21 @@ names, unambiguous unqualified input columns, ON joins, filter/aggregate
 expressions and ORDER BY output aliases. Unknown or ambiguous inputs fail the
 entire registration batch without allocating policy IDs.
 
-The current conservative binder explicitly rejects CTEs, derived/lateral tables,
-expression/correlated subqueries, table functions, temporal tables, table-column
-alias lists, NATURAL/USING joins, set operations, wildcard projections and unnamed
-computed outputs. Output-alias references outside ORDER BY are not resolved
-unless also valid input-column references. These are current implementation
-limits, not a claim such SQL cannot be validated. No database query is executed
-to infer an output schema or validate dependencies.
+The binder also checks aliased non-LATERAL derived tables, positional set
+operations and nested expression subqueries such as correlated `NOT EXISTS`.
+Each set-operation arm is bound separately, with equal projection widths and
+output names taken from the left arm. An expression subquery can see its outer
+query's input columns; an inner alias shadows the same alias in an enclosing
+scope. Non-LATERAL derived tables do not inherit the surrounding scope.
+Projected dimension columns must have explicit, unambiguous names; an unnamed
+expression such as `SELECT 1` is allowed inside an `EXISTS` subquery.
+
+CTEs, LATERAL relations, table functions, temporal tables, table-column alias
+lists, NATURAL/USING joins, non-positional set operations and wildcard
+projections still fail explicitly. Use functions such as DuckDB's
+`struct_extract` to address typed struct fields through a bound catalog column.
+These are implementation boundaries, not constraints on SQL semantics.
+The static binder never executes a query to infer its dependencies or schema.
 
 ## No-SINK output applicability
 
