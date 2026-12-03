@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- Bind aliased derived tables, positional set operations such as `UNION`,
+  and correlated expression subqueries such as `NOT EXISTS` inside
+  `DIMENSION` queries. Registration still verifies dependencies and rejects
+  unsupported scopes rather than skipping validation.
+
 ## 0.3.0
 
 - **Python API change:** `Connection.execute()` returns an `ExecutionOutcome`

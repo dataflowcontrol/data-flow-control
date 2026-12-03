@@ -6,7 +6,7 @@ use crate::{
 };
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, JoinConstraint, JoinOperator, Query,
-    SelectItem, SetExpr, Statement, TableFactor, Visit, Visitor,
+    SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, Visit, Visitor,
 };
 use std::{collections::HashSet, ops::ControlFlow};
 
@@ -23,7 +23,7 @@ pub(super) fn bound_projection(
     let Statement::Query(query) = crate::parser::parse_query(sql)? else {
         return Err(unsupported("requires a SELECT query"));
     };
-    bind_query(catalog, &query)
+    bind_query(catalog, &query, &[], true)
 }
 
 fn unsupported(detail: &str) -> RewriteError {
@@ -40,7 +40,16 @@ fn unknown(kind: ErrorKind, detail: String) -> RewriteError {
     )
 }
 
-fn bind_query(catalog: &TableCatalog, query: &Query) -> Result<Vec<String>, RewriteError> {
+// The last scope is the nearest enclosing SELECT. A derived table is bound
+// independently unless LATERAL is explicitly supported.
+type OuterScopes<'a> = [&'a [Relation]];
+
+fn bind_query(
+    catalog: &TableCatalog,
+    query: &Query,
+    outer: &OuterScopes<'_>,
+    named_outputs: bool,
+) -> Result<Vec<String>, RewriteError> {
     if query.with.is_some()
         || !query.locks.is_empty()
         || query.for_clause.is_some()
@@ -50,16 +59,51 @@ fn bind_query(catalog: &TableCatalog, query: &Query) -> Result<Vec<String>, Rewr
             "does not yet support CTEs, locking, or dialect-specific query clauses",
         ));
     }
-    let (relations, outputs) = match query.body.as_ref() {
+    let (relations, outputs) = bind_body(catalog, query.body.as_ref(), outer, named_outputs)?;
+    let output_names = outputs.iter().cloned().collect();
+    check(catalog, &query.order_by, &relations, outer, &output_names)?;
+    check(catalog, &query.limit, &relations, outer, &HashSet::new())?;
+    check(catalog, &query.limit_by, &relations, outer, &HashSet::new())?;
+    check(catalog, &query.offset, &relations, outer, &HashSet::new())?;
+    check(catalog, &query.fetch, &relations, outer, &HashSet::new())?;
+    Ok(outputs)
+}
+
+fn bind_body(
+    catalog: &TableCatalog,
+    body: &SetExpr,
+    outer: &OuterScopes<'_>,
+    named_outputs: bool,
+) -> Result<(Vec<Relation>, Vec<String>), RewriteError> {
+    match body {
         SetExpr::Query(inner) => {
-            let outputs = bind_query(catalog, inner)?;
-            (
-                vec![Relation {
-                    columns: outputs.iter().cloned().collect(),
-                    ..Default::default()
-                }],
-                outputs,
-            )
+            let outputs = bind_query(catalog, inner, outer, named_outputs)?;
+            Ok((Vec::new(), outputs))
+        }
+        SetExpr::SetOperation {
+            set_quantifier,
+            left,
+            right,
+            ..
+        } => {
+            if !matches!(
+                set_quantifier,
+                SetQuantifier::None | SetQuantifier::All | SetQuantifier::Distinct
+            ) {
+                return Err(unsupported(
+                    "does not yet bind non-positional set operations",
+                ));
+            }
+            let (_, left) = bind_body(catalog, left, outer, named_outputs)?;
+            let (_, right) = bind_body(catalog, right, outer, false)?;
+            if left.len() != right.len() {
+                return Err(unsupported(
+                    "requires equal projection widths in set operations",
+                ));
+            }
+            // Set result names come from the left arm. Arm relations are not
+            // visible to the compound query's ORDER BY or enclosing query.
+            Ok((Vec::new(), left))
         }
         SetExpr::Select(select) => {
             if select.into.is_some()
@@ -95,7 +139,7 @@ fn bind_query(catalog: &TableCatalog, query: &Query) -> Result<Vec<String>, Rewr
                     // ON can see only the accumulated left side and this right side,
                     // never a relation introduced by a later JOIN.
                     if let Some(JoinConstraint::On(expr)) = constraint {
-                        check(expr, &relations, &HashSet::new())?;
+                        check(catalog, expr, &relations, outer, &HashSet::new())?;
                     }
                 }
             }
@@ -104,7 +148,13 @@ fn bind_query(catalog: &TableCatalog, query: &Query) -> Result<Vec<String>, Rewr
             // an invalid forward reference and make an earlier valid name ambiguous.
             let mut final_expressions = select.as_ref().clone();
             final_expressions.from.clear();
-            check(&final_expressions, &relations, &HashSet::new())?;
+            check(
+                catalog,
+                &final_expressions,
+                &relations,
+                outer,
+                &HashSet::new(),
+            )?;
             let mut outputs = Vec::new();
             for projection in &select.projection {
                 let name = match projection {
@@ -113,6 +163,12 @@ fn bind_query(catalog: &TableCatalog, query: &Query) -> Result<Vec<String>, Rewr
                     SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
                         parts.last().unwrap().value.clone()
                     }
+                    SelectItem::UnnamedExpr(_) if !named_outputs => {
+                        // Expression subqueries need their dependencies and arity
+                        // checked, but SELECT 1 in EXISTS exports no column name.
+                        outputs.push(String::new());
+                        continue;
+                    }
                     _ => {
                         return Err(unsupported(
                             "requires explicitly named projection expressions and does not expand wildcards",
@@ -120,25 +176,38 @@ fn bind_query(catalog: &TableCatalog, query: &Query) -> Result<Vec<String>, Rewr
                     }
                 };
                 let name = ColumnName::new(name).key();
-                if outputs.contains(&name) {
+                if named_outputs && outputs.contains(&name) {
                     return Err(unsupported("requires unambiguous output column names"));
                 }
                 outputs.push(name);
             }
-            (relations, outputs)
+            Ok((relations, outputs))
         }
-        _ => return Err(unsupported("does not yet bind set operations or VALUES")),
-    };
-    let output_names = outputs.iter().cloned().collect();
-    check(&query.order_by, &relations, &output_names)?;
-    check(&query.limit, &relations, &HashSet::new())?;
-    check(&query.limit_by, &relations, &HashSet::new())?;
-    check(&query.offset, &relations, &HashSet::new())?;
-    check(&query.fetch, &relations, &HashSet::new())?;
-    Ok(outputs)
+        _ => Err(unsupported(
+            "does not yet bind this query body (including VALUES)",
+        )),
+    }
 }
 
 fn bind_table(catalog: &TableCatalog, factor: &TableFactor) -> Result<Relation, RewriteError> {
+    if let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias: Some(alias),
+    } = factor
+    {
+        if !alias.columns.is_empty() {
+            return Err(unsupported(
+                "does not yet bind derived table column alias lists",
+            ));
+        }
+        let outputs = bind_query(catalog, subquery, &[], true)?;
+        return Ok(Relation {
+            qualifiers: HashSet::from([TableKey::new(&alias.name.value)]),
+            columns: outputs.into_iter().collect(),
+        });
+    }
+
     let TableFactor::Table {
         name,
         alias,
@@ -148,7 +217,7 @@ fn bind_table(catalog: &TableCatalog, factor: &TableFactor) -> Result<Relation, 
     } = factor
     else {
         return Err(unsupported(
-            "does not yet bind derived tables, table functions, or lateral/correlated scopes",
+            "does not yet bind unaliased derived tables, table functions, or LATERAL relations",
         ));
     };
     if args.is_some() || version.is_some() || alias.as_ref().is_some_and(|a| !a.columns.is_empty())
@@ -178,13 +247,18 @@ fn bind_table(catalog: &TableCatalog, factor: &TableFactor) -> Result<Relation, 
 }
 
 fn check<T: Visit>(
+    catalog: &TableCatalog,
     node: &T,
     relations: &[Relation],
+    outer: &OuterScopes<'_>,
     outputs: &HashSet<String>,
 ) -> Result<(), RewriteError> {
     struct Binder<'a> {
+        catalog: &'a TableCatalog,
         relations: &'a [Relation],
+        outer: &'a OuterScopes<'a>,
         outputs: &'a HashSet<String>,
+        nested_queries: usize,
     }
     impl Binder<'_> {
         fn column(&self, qualifier: Option<TableKey>, column: &str) -> Result<(), RewriteError> {
@@ -192,14 +266,30 @@ fn check<T: Visit>(
             if qualifier.is_none() && self.outputs.contains(&key) {
                 return Ok(());
             }
-            let matching: Vec<_> = self
-                .relations
-                .iter()
-                .filter(|r| qualifier.as_ref().is_none_or(|q| r.qualifiers.contains(q)))
-                .collect();
-            let count = matching.iter().filter(|r| r.columns.contains(&key)).count();
-            if count == 1 {
-                return Ok(());
+            let mut count = 0;
+            for scope in std::iter::once(self.relations).chain(self.outer.iter().rev().copied()) {
+                let mut qualifiers = 0;
+                for relation in scope {
+                    if qualifier
+                        .as_ref()
+                        .is_none_or(|q| relation.qualifiers.contains(q))
+                    {
+                        qualifiers += 1;
+                        count += usize::from(relation.columns.contains(&key));
+                    }
+                }
+                // A local qualifier shadows an outer qualifier, even if the
+                // requested column is absent. Unqualified columns use the
+                // nearest scope with a matching column.
+                if count != 0 || (qualifier.is_some() && qualifiers != 0) {
+                    if count == 1 && (qualifier.is_none() || qualifiers == 1) {
+                        return Ok(());
+                    }
+                    if qualifiers > 1 && qualifier.is_some() {
+                        count = qualifiers;
+                    }
+                    break;
+                }
             }
             Err(unknown(
                 ErrorKind::UnknownColumn,
@@ -219,30 +309,42 @@ fn check<T: Visit>(
         }
         fn qualifier(&self, name: &sqlparser::ast::ObjectName) -> Result<(), RewriteError> {
             let key = TableKey::new(&name.to_string());
-            if self
-                .relations
-                .iter()
-                .filter(|r| r.qualifiers.contains(&key))
-                .count()
-                == 1
-            {
-                Ok(())
-            } else {
-                Err(unknown(
-                    ErrorKind::UnknownTable,
-                    format!("Dimension wildcard qualifier '{name}' is not bound unambiguously"),
-                ))
+            for scope in std::iter::once(self.relations).chain(self.outer.iter().rev().copied()) {
+                match scope.iter().filter(|r| r.qualifiers.contains(&key)).count() {
+                    0 => continue,
+                    1 => return Ok(()),
+                    _ => break,
+                }
             }
+            Err(unknown(
+                ErrorKind::UnknownTable,
+                format!("Dimension wildcard qualifier '{name}' is not bound unambiguously"),
+            ))
         }
     }
     impl Visitor for Binder<'_> {
         type Break = RewriteError;
-        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
-            ControlFlow::Break(unsupported(
-                "does not yet bind nested expression/correlated subqueries",
-            ))
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+            if self.nested_queries == 0 {
+                let mut visible = self.outer.to_vec();
+                visible.push(self.relations);
+                if let Err(error) = bind_query(self.catalog, query, &visible, false) {
+                    return ControlFlow::Break(error);
+                }
+            }
+            // bind_query checks this subtree in its own scope. The generic
+            // visitor still traverses it; skip those duplicate visits here.
+            self.nested_queries += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+            self.nested_queries -= 1;
+            ControlFlow::Continue(())
         }
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if self.nested_queries != 0 {
+                return ControlFlow::Continue(());
+            }
             let result = match expr {
                 Expr::Identifier(ident) => self.column(None, &ident.value),
                 Expr::CompoundIdentifier(parts) if parts.len() >= 2 => self.column(
@@ -281,7 +383,13 @@ fn check<T: Visit>(
             }
         }
     }
-    match node.visit(&mut Binder { relations, outputs }) {
+    match node.visit(&mut Binder {
+        catalog,
+        relations,
+        outer,
+        outputs,
+        nested_queries: 0,
+    }) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(error) => Err(error),
     }
@@ -321,6 +429,11 @@ mod tests {
             "SELECT u.id AS uid FROM s.users u JOIN roles r ON u.id=r.id WHERE r.enabled",
             "SELECT MAX(id) AS id FROM s.users HAVING MAX(id) > 0",
             "SELECT 1 AS id",
+            "SELECT id FROM s.users UNION SELECT id FROM roles",
+            "SELECT d.uid FROM (SELECT id AS uid FROM s.users UNION ALL SELECT id FROM roles) d",
+            "SELECT u.id FROM s.users u WHERE NOT EXISTS (SELECT 1 FROM roles r WHERE r.id=u.id)",
+            "SELECT u.id FROM s.users u WHERE EXISTS (SELECT 1 FROM roles r WHERE EXISTS (SELECT 1 FROM roles t WHERE t.id=r.id AND t.id=u.id))",
+            "SELECT u.id FROM s.users u WHERE EXISTS (SELECT 1 FROM roles r WHERE r.id = u.id AND EXISTS (SELECT 1 WHERE enabled))",
             "SELECT a.id AS id FROM s.users a JOIN roles b ON b.id=a.id JOIN s.users c ON c.id=b.id",
             "SELECT a.id AS id FROM s.users a JOIN roles b ON enabled JOIN roles c ON c.id=b.id",
         ] {
@@ -334,6 +447,14 @@ mod tests {
             "WITH d AS (SELECT id FROM ghost) SELECT id FROM d",
             "SELECT d.id FROM (SELECT id FROM ghost) d",
             "SELECT (SELECT ghost.id FROM ghost) AS id",
+            "SELECT id FROM s.users UNION SELECT missing FROM roles",
+            "SELECT id FROM s.users UNION SELECT id, enabled FROM roles",
+            "SELECT id FROM s.users UNION BY NAME SELECT id FROM roles",
+            "SELECT u.id FROM s.users u WHERE EXISTS (SELECT 1 FROM roles u WHERE u.\"display name\" IS NOT NULL)",
+            "SELECT u.id FROM s.users u WHERE EXISTS (SELECT 1 FROM roles r WHERE r.id = u.missing)",
+            "SELECT u.id FROM s.users u WHERE EXISTS (SELECT 1 FROM roles r WHERE EXISTS (SELECT 1 FROM ghost g WHERE g.id = r.id))",
+            "SELECT d.id FROM s.users u CROSS JOIN (SELECT u.id AS id) d",
+            "SELECT d.id FROM s.users u CROSS JOIN LATERAL (SELECT u.id AS id) d",
             "SELECT u.id FROM s.users u JOIN roles r USING (id)",
         ] {
             assert!(bound_projection(&c, sql).is_err(), "{sql}");
