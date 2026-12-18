@@ -20,7 +20,7 @@ def connection():
         yield conn
 
 
-def _policy(constraint, *, dimension="SELECT id FROM lookup_correct"):
+def _policy(constraint, *, dimension="SELECT MIN(id) AS id FROM lookup_correct"):
     return Policy.from_pgn(
         f"SOURCE source AS s SINK target AS t DIMENSION ({dimension}) AS d "
         f"CONSTRAINT {constraint} ON FAIL REMOVE"
@@ -43,8 +43,8 @@ def test_constraint_preflight_rejects_invalid_backend_bindings(connection, const
 
 
 def test_backend_binds_dimension_even_if_constraint_does_not_reference_it(connection):
-    policy = _policy("TRUE", dimension="SELECT lower(id) AS id FROM lookup_correct")
-    with pytest.raises(PassantRewriteError, match=r"DIMENSION 'd' failed.*lower"):
+    policy = _policy("TRUE", dimension="SELECT MIN(val + 1) AS id FROM lookup_correct")
+    with pytest.raises(PassantRewriteError, match=r"DIMENSION 'd' failed.*VARCHAR"):
         connection.register_policy(policy)
     assert connection.policies() == []
 
@@ -110,9 +110,7 @@ def test_table_function_is_not_run_at_registration(connection):
 
 
 def test_late_bound_output_and_dimension_names_are_not_fabricated(connection):
-    policy = Policy.from_pgn(
-        "SOURCE source CONSTRAINT _OUTPUT_.query_defined > 0 ON FAIL REMOVE"
-    )
+    policy = Policy.from_pgn("SOURCE source CONSTRAINT _OUTPUT_.query_defined > 0 ON FAIL REMOVE")
     connection.register_policy(policy)
     status = connection.last_policy_registration_validation[0]["constraint"]
     assert status == "static only: _OUTPUT_ columns depend on a future query"

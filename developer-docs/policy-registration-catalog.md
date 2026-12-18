@@ -109,3 +109,21 @@ one row; if no row matches, SQL returns NULL and the required equality is
 not true. As before, only SQL TRUE passes a policy predicate. Unsupported
 nested policy-subquery scopes fail explicitly. This change does not add raw
 INSERT VALUES support to native RETRY.
+
+#### Migrating previously accepted policies
+
+- Replace an unkeyed session/context table with a literal singleton, or a
+  global aggregate that yields the policy decision even when the input is
+  empty. A table that happened to contain one row at registration no longer
+  proves singleton cardinality.
+- For a known lookup, declare the database key, and use a direct equality
+  such as `lookup.id = proposed.lookup_id AND lookup.allowed`. For grouped
+  dimensions, project the grouping keys and bind every one.
+- If the intended relationship was existential or universal over many rows,
+  state that explicitly in a policy's `EXISTS` or `NOT EXISTS` subquery instead
+  of declaring those tables as scalar DIMENSIONs. For example, a restriction
+  on decision provenance can use `NOT EXISTS (SELECT 1 FROM used_columns c
+  JOIN protected_columns p ON ... WHERE c.query_id = proposed.query_id)`;
+  join and filter the independent evidence inside that subquery.
+- Do not add `LIMIT 1` to silence an ambiguous lookup. Decide which row should
+  match, or express what should happen over all matches.

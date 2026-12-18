@@ -108,6 +108,7 @@ impl PolicyStore {
                 on_fail: Resolution::Remove,
                 ..
             } if required_sources.is_empty() && sources.len() == 1
+              && policy.dimension_tables().is_empty() && policy.dimension_queries().is_empty()
         );
         let (source_local_conjuncts, constraint_referenced_sources, constraint_referenced_columns) =
             if let Some(compiled) = constraint.as_ref() {
@@ -188,6 +189,7 @@ pub(crate) fn compile_branch_policy(
             on_fail: Resolution::Remove,
             ..
         } if required_sources.is_empty() && sources.len() == 1
+              && policy.dimension_tables().is_empty() && policy.dimension_queries().is_empty()
     );
     let referenced = compile_constraint_referenced_source_keys(&constraint_ast, &source_keys);
     let columns = dedup_referenced_column_keys(compile_constraint_referenced_column_keys(

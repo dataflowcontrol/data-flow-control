@@ -639,6 +639,16 @@ pub(crate) fn key_bindings(
     keys: &[String],
     allowed_qualifiers: Option<&HashSet<TableKey>>,
 ) -> Result<Vec<(String, Expr)>, RewriteError> {
+    key_bindings_inner(expr, alias, keys, allowed_qualifiers, false)
+}
+
+fn key_bindings_inner(
+    expr: &Expr,
+    alias: &str,
+    keys: &[String],
+    allowed_qualifiers: Option<&HashSet<TableKey>>,
+    allow_missing: bool,
+) -> Result<Vec<(String, Expr)>, RewriteError> {
     use sqlparser::ast::BinaryOperator;
     fn collect<'a>(expr: &'a Expr, xs: &mut Vec<(&'a Expr, &'a Expr)>) {
         match expr {
@@ -670,27 +680,41 @@ pub(crate) fn key_bindings(
     }
     let mut equalities = Vec::new();
     collect(expr, &mut equalities);
-    keys.iter().map(|key| {
+    let mut resolved = Vec::new();
+    for key in keys {
         let mut matches = Vec::new();
         for (left, right) in &equalities {
             for (dim, bound) in [(*left, *right), (*right, *left)] {
-                if !qualified(dim).is_some_and(|(table,col)|
-                    table.eq_ignore_ascii_case(alias) && col.eq_ignore_ascii_case(key)) {
+                if !qualified(dim).is_some_and(|(table, col)| {
+                    table.eq_ignore_ascii_case(alias) && col.eq_ignore_ascii_case(key)
+                }) {
                     continue;
                 }
                 if let Some(allowed) = allowed_qualifiers
-                    && !qualified(bound).is_some_and(|(table,_)| allowed.contains(&TableKey::new(table))) {
+                    && !qualified(bound)
+                        .is_some_and(|(table, _)| allowed.contains(&TableKey::new(table)))
+                {
                     continue;
                 }
                 matches.push(bound.clone());
             }
         }
         match matches.as_slice() {
-            [found] => Ok((key.clone(), found.clone())),
-            [] => Err(unsupported(&format!("'{alias}.{key}' needs an explicit conjunctive equality to a SOURCE or pre-write SINK column"))),
-            _ => Err(unsupported(&format!("'{alias}.{key}' has an ambiguous policy key binding"))),
+            [found] => resolved.push((key.clone(), found.clone())),
+            [] if allow_missing => continue,
+            [] => {
+                return Err(unsupported(&format!(
+                    "'{alias}.{key}' needs an explicit conjunctive equality to a SOURCE or pre-write SINK column"
+                )));
+            }
+            _ => {
+                return Err(unsupported(&format!(
+                    "'{alias}.{key}' has an ambiguous policy key binding"
+                )));
+            }
         }
-    }).collect()
+    }
+    Ok(resolved)
 }
 
 /// Metadata proves uniqueness; a mutable row-count sample never does.
@@ -703,9 +727,7 @@ pub(crate) fn physical_key_binding(
 ) -> Result<(String, Expr), RewriteError> {
     let mut candidates = Vec::new();
     for key in catalog.unique_column_names(table) {
-        if let Ok(mut binding) = key_bindings(expr, alias, &[key], allowed) {
-            candidates.append(&mut binding);
-        }
+        candidates.extend(key_bindings_inner(expr, alias, &[key], allowed, true)?);
     }
     if candidates.len() != 1 {
         return Err(unsupported(&format!(

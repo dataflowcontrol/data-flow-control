@@ -189,7 +189,7 @@ class DuckDBAdapter:
     def introspect_catalog(self, *, include_row_counts: bool = False) -> dict:
         table_names = self._list_catalog_tables()
         columns_by_table = self._fetch_all_table_columns(table_names)
-        primary_keys = self._fetch_all_primary_keys(table_names)
+        unique_keys = self._fetch_all_single_column_keys(table_names)
         tables: dict[str, dict] = {}
         unique_columns: list[list[str]] = []
         for table_name in table_names:
@@ -205,7 +205,7 @@ class DuckDBAdapter:
                 if row_count is not None:
                     entry["row_count"] = row_count
             tables[table_name] = entry
-            for column in primary_keys.get(table_name, []):
+            for column in unique_keys.get(table_name, []):
                 unique_columns.append([table_name, column])
         return build_catalog_snapshot(
             dialect=self.dialect,
@@ -276,23 +276,24 @@ class DuckDBAdapter:
             columns.setdefault(key, {})[column] = str(data_type).upper()
         return columns
 
-    def _fetch_all_primary_keys(self, table_names: list[str]) -> dict[str, list[str]]:
+    def _fetch_all_single_column_keys(self, table_names: list[str]) -> dict[str, list[str]]:
         try:
             rows = self.execute(
-                "SELECT table_name, constraint_column_names FROM duckdb_constraints() "
-                "WHERE constraint_type = 'PRIMARY KEY'"
+                "SELECT schema_name, table_name, constraint_column_names FROM duckdb_constraints() "
+                "WHERE database_name = current_database() "
+                "AND constraint_type IN ('PRIMARY KEY', 'UNIQUE') "
+                "AND len(constraint_column_names) = 1"
             ).fetchall()
         except duckdb.Error:
             return {}
-        by_short: dict[str, list[str]] = {}
-        for table_name, column_names in rows:
-            for column in column_names:
-                by_short.setdefault(table_name.lower(), []).append(column)
+        names = {name.lower(): name for name in table_names}
         keys: dict[str, list[str]] = {}
-        for qualified in table_names:
-            short = qualified.split(".")[-1].lower()
-            if short in by_short:
-                keys[qualified] = by_short[short]
+        for schema, table_name, column_names in rows:
+            qualified = (
+                table_name if schema.lower() in ("main", "temp") else f"{schema}.{table_name}"
+            )
+            if (name := names.get(qualified.lower())) is not None:
+                keys.setdefault(name, []).append(column_names[0])
         return keys
 
     def _table_row_count(self, table_name: str) -> int | None:

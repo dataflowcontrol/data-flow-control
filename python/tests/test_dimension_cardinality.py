@@ -124,3 +124,38 @@ def test_physical_dimension_needs_enforced_unique_key_and_keeps_missing_row_visi
     assert conn.execute("INSERT INTO target SELECT id FROM inputs").status == "retry"
     assert raw.execute("SELECT * FROM target").fetchall() == []
     assert conn.execute("INSERT INTO target SELECT id FROM inputs WHERE id = 1").status == "allowed"
+
+
+def test_composite_primary_key_is_not_single_column_uniqueness():
+    raw = duckdb.connect()
+    raw.execute("""
+      CREATE TABLE target(id INT);
+      CREATE TABLE dim(id INT, slot INT, valid BOOLEAN, PRIMARY KEY (id, slot));
+      INSERT INTO dim VALUES (1, 1, TRUE), (1, 2, FALSE);
+    """)
+    conn = dfc(raw)
+    with pytest.raises(Exception, match="unique key"):
+        conn.register_policy(
+            Policy.from_pgn(
+                "SINK target AS s DIMENSION dim AS d "
+                "CONSTRAINT d.id = s.id AND d.valid ON FAIL RETRY('regz experiment policy violation')"
+            )
+        )
+
+
+def test_alternative_unique_key_does_not_hide_ambiguous_binding():
+    raw = duckdb.connect()
+    raw.execute("""
+      CREATE TABLE target(a INT, b INT, c INT);
+      CREATE TABLE dim(id INT PRIMARY KEY, alt INT UNIQUE);
+    """)
+    conn = dfc(raw)
+    with pytest.raises(Exception, match="d.id.*ambiguous"):
+        conn.register_policy(
+            Policy.from_pgn(
+                "SINK target AS s DIMENSION dim AS d "
+                "CONSTRAINT d.id = s.a AND d.id = s.b AND d.alt = s.c "
+                "ON FAIL RETRY('regz experiment policy violation')"
+            )
+        )
+    assert conn.policies() == []
