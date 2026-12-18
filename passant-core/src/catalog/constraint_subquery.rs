@@ -141,12 +141,12 @@ mod tests {
         catalog.register_table("tenant.path_lookup", vec!["id".into()]);
         let mut rewriter = PassantRewriter::with_catalog(catalog);
         rewriter.register_policy_text(&format!(
-            "SINK target AS t DIMENSION lookup_correct AS d CONSTRAINT {constraint} ON FAIL RETRY('blocked')"
+            "SINK target AS t CONSTRAINT {constraint} ON FAIL RETRY('blocked')"
         ))
     }
 
     #[test]
-    fn rejects_missing_subquery_relations_with_a_valid_dimension() {
+    fn rejects_missing_subquery_relations_with_a_known_lookup() {
         let cases = [
             (
                 "EXISTS (SELECT 1 FROM lookup_typo AS d WHERE d.id = t.id)",

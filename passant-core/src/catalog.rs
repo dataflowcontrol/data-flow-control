@@ -434,34 +434,6 @@ fn validate_pgn_policy_parsed(
         sink_names.insert(TableKey::new(sink_alias));
     }
 
-    let allowed_dimension_keys = source_qualifier_names.union(&sink_names).cloned().collect();
-    for table in dimension_tables {
-        let alias = dimension_aliases
-            .iter()
-            .find_map(|(alias, base)| base.eq_ignore_ascii_case(table).then_some(alias.as_str()))
-            .unwrap_or(table);
-        dimension::physical_key_binding(
-            catalog,
-            expr,
-            table,
-            alias,
-            Some(&allowed_dimension_keys),
-        )?;
-    }
-    for (alias, query_sql) in dimension_queries {
-        match dimension::query_cardinality(query_sql)? {
-            dimension::QueryCardinality::Singleton => {}
-            dimension::QueryCardinality::GroupKey(keys) => {
-                dimension::key_bindings(expr, alias, &keys, Some(&allowed_dimension_keys))?;
-            }
-            dimension::QueryCardinality::Unknown => {
-                return Err(RewriteError::unsupported_statement(format!(
-                    "DIMENSION '{alias}' has no provable singleton or unique projected grouping key"
-                )));
-            }
-        }
-    }
-
     if !sources.is_empty() && sink.is_none() {
         let sink_equality_sources =
             source_columns_in_sink_equality_expr(expr, &source_qualifier_names, &sink_names);
@@ -576,6 +548,35 @@ fn validate_pgn_policy_parsed(
                 Some(constraint.to_string()),
                 Some("catalog_validation"),
             ));
+        }
+    }
+
+    dimension::check_constraint_scope(expr, &dimension_columns.keys().cloned().collect())?;
+    let allowed_dimension_keys = source_qualifier_names.union(&sink_names).cloned().collect();
+    for table in dimension_tables {
+        let alias = dimension_aliases
+            .iter()
+            .find_map(|(alias, base)| base.eq_ignore_ascii_case(table).then_some(alias.as_str()))
+            .unwrap_or(table);
+        dimension::physical_key_binding(
+            catalog,
+            expr,
+            table,
+            alias,
+            Some(&allowed_dimension_keys),
+        )?;
+    }
+    for (alias, query_sql) in dimension_queries {
+        match dimension::query_cardinality(query_sql)? {
+            dimension::QueryCardinality::Singleton => {}
+            dimension::QueryCardinality::GroupKey(keys) => {
+                dimension::key_bindings(expr, alias, &keys, Some(&allowed_dimension_keys))?;
+            }
+            dimension::QueryCardinality::Unknown => {
+                return Err(RewriteError::unsupported_statement(format!(
+                    "DIMENSION '{alias}' has no provable singleton or unique projected grouping key"
+                )));
+            }
         }
     }
 
@@ -1090,6 +1091,8 @@ mod tests {
     fn validates_constraint_columns_through_dimension_alias() {
         let mut catalog = sample_catalog();
         catalog.register_table("catalog_users", vec!["id".into(), "name".into()]);
+        catalog.register_unique_column("foo", "id");
+        catalog.register_unique_column("catalog_users", "id");
         let mut dimension_aliases = HashMap::new();
         dimension_aliases.insert("u".to_string(), "catalog_users".to_string());
         let policy = PolicyIr::Pgn {
@@ -1101,7 +1104,7 @@ mod tests {
             sink: None,
             sink_alias: None,
             source_aliases: HashMap::new(),
-            constraint: "max(foo.id) > 1 AND u.id = 1".into(),
+            constraint: "foo.id = u.id AND u.name IS NOT NULL".into(),
             on_fail: Resolution::Remove,
             description: None,
         };
@@ -1119,7 +1122,7 @@ mod tests {
         let mut dimension_queries = HashMap::new();
         dimension_queries.insert(
             "u".to_string(),
-            "(SELECT user_id FROM session_user)".to_string(),
+            "(SELECT MIN(user_id) AS user_id FROM session_user)".to_string(),
         );
         let policy = PolicyIr::Pgn {
             sources: vec!["foo".into()],

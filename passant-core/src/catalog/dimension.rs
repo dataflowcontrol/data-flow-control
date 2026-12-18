@@ -714,3 +714,43 @@ pub(crate) fn physical_key_binding(
     }
     Ok(candidates.remove(0))
 }
+
+/// The scalar lookup lowerer does not rewrite aliases inside policy-owned
+/// expression subqueries: those may be shadowed. Reject use of a DIMENSION
+/// qualifier there before registration rather than failing on the first write.
+pub(crate) fn check_constraint_scope(
+    expr: &Expr,
+    aliases: &HashSet<TableKey>,
+) -> Result<(), RewriteError> {
+    struct Scope<'a> {
+        aliases: &'a HashSet<TableKey>,
+        depth: usize,
+    }
+    impl Visitor for Scope<'_> {
+        type Break = RewriteError;
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<Self::Break> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<Self::Break> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if self.depth > 0
+                && let Expr::CompoundIdentifier(parts) = expr
+                && parts.len() == 2
+                && self.aliases.contains(&TableKey::new(&parts[0].value))
+            {
+                return ControlFlow::Break(unsupported(
+                    "does not support DIMENSION qualifiers inside authored expression subqueries",
+                ));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    match expr.visit(&mut Scope { aliases, depth: 0 }) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
+}
