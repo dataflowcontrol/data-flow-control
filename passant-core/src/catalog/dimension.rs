@@ -502,15 +502,17 @@ fn classify_query(query: &Query) -> Result<QueryCardinality, RewriteError> {
     impl Visitor for ScalarProjection {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            if let Expr::Function(f) = expr {
-                if f.over.is_some()
-                    || !matches!(
-                        f.name.to_string().to_ascii_uppercase().as_str(),
-                        "COUNT" | "MIN" | "MAX" | "SUM" | "AVG" | "COALESCE"
-                    )
+            match expr {
+                Expr::Function(f)
+                    if f.over.is_some()
+                        || !matches!(
+                            f.name.to_string().to_ascii_uppercase().as_str(),
+                            "COUNT" | "MIN" | "MAX" | "SUM" | "AVG" | "COALESCE"
+                        ) =>
                 {
                     return ControlFlow::Break(());
                 }
+                _ => {}
             }
             ControlFlow::Continue(())
         }
