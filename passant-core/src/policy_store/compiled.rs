@@ -8,7 +8,6 @@ use super::PolicyStore;
 use crate::identifiers::{ColumnKey, TableKey};
 use crate::policy::{PolicyIr, Resolution};
 use crate::policy_compile::{ParsedPolicyConstraint, parse_policy_constraint};
-use crate::rewriter::dimensions::{DimensionJoinPlan, compile_dimension_join_plan};
 use crate::rewriter::preprocess_policy_constraint;
 use crate::semiring::{AggregateAnalysis, SemiringAnalysis, analyze_constraint_expr};
 use crate::source_sets::{
@@ -47,8 +46,6 @@ pub struct CompiledPolicy {
     pub(crate) constraint_referenced_sources: SmallVec<[TableKey; 4]>,
     /// Qualified columns referenced in the constraint/dimensions, interned at registration.
     pub(crate) constraint_referenced_columns: SmallVec<[(TableKey, ColumnKey); 4]>,
-    /// Cached dimension equalities from the constraint AST (registration-time).
-    pub(crate) dimension_join_plan: Option<DimensionJoinPlan>,
 }
 
 pub(crate) fn is_enforcement_resolution(resolution: Resolution) -> bool {
@@ -135,19 +132,6 @@ impl PolicyStore {
             } else {
                 (None, SmallVec::new(), SmallVec::new())
             };
-        let dimension_join_plan = constraint.as_ref().and_then(|compiled| {
-            if policy.dimension_tables().is_empty() && policy.dimension_queries().is_empty() {
-                return None;
-            }
-            let source_key_set: HashSet<_> = source_keys.iter().cloned().collect();
-            compile_dimension_join_plan(
-                &compiled.ast,
-                policy.dimension_tables(),
-                policy.dimension_aliases(),
-                policy.dimension_queries(),
-                &source_key_set,
-            )
-        });
 
         CompiledPolicy {
             original_policy_index: index,
@@ -165,7 +149,6 @@ impl PolicyStore {
             source_local_conjuncts,
             constraint_referenced_sources,
             constraint_referenced_columns,
-            dimension_join_plan,
         }
     }
 }
@@ -223,19 +206,6 @@ pub(crate) fn compile_branch_policy(
         } else {
             None
         };
-    let dimension_join_plan =
-        if policy.dimension_tables().is_empty() && policy.dimension_queries().is_empty() {
-            None
-        } else {
-            let source_key_set: HashSet<_> = source_keys.iter().cloned().collect();
-            compile_dimension_join_plan(
-                &constraint_ast,
-                policy.dimension_tables(),
-                policy.dimension_aliases(),
-                policy.dimension_queries(),
-                &source_key_set,
-            )
-        };
 
     CompiledPolicy {
         original_policy_index: index,
@@ -253,7 +223,6 @@ pub(crate) fn compile_branch_policy(
         source_local_conjuncts,
         constraint_referenced_sources: referenced,
         constraint_referenced_columns: columns,
-        dimension_join_plan,
     }
 }
 

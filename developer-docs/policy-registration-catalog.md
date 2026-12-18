@@ -88,3 +88,24 @@ INSERT-output aggregate plans with explicit final-endpoint handling remain usabl
 Successful INSERT retains its INSERT wrapper; output checking does not turn a write
 into a SELECT. If schema changes occur through the raw database connection rather
 than `Connection`, call `refresh_catalog(force=True)` before rewriting.
+
+### DIMENSION cardinality
+
+Catalog binding and cardinality are separate checks. A dimension must prove
+one output row from its SQL shape (an uncapped literal SELECT or an uncapped
+global aggregate without HAVING), or prove a unique lookup key and bind
+each key column with a top-level conjunctive equality to a declared SOURCE
+or pre-write SINK. Derived grouping keys must be projected unambiguously;
+physical single-column keys must be enforced by the database catalog. A
+mutable row-count observation, arbitrary LIMIT, OR clause, or nonunique
+lookup is not a uniqueness proof. Unsupported SQL shapes fail registration.
+PostgreSQL introspection records non-deferrable single-column primary and
+unique constraints. Composite physical constraints and general proof of
+uniqueness for arbitrary SQL are outside this implementation.
+
+The rewrite evaluates dimensions as scalar lookups, not joins that multiply
+contributors or filter away would-be writes. A keyed lookup finds at most
+one row; if no row matches, SQL returns NULL and the required equality is
+not true. As before, only SQL TRUE passes a policy predicate. Unsupported
+nested policy-subquery scopes fail explicitly. This change does not add raw
+INSERT VALUES support to native RETRY.

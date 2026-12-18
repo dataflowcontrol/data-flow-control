@@ -435,6 +435,19 @@ fn validate_pgn_policy_parsed(
     }
 
     let allowed_dimension_keys = source_qualifier_names.union(&sink_names).cloned().collect();
+    for table in dimension_tables {
+        let alias = dimension_aliases
+            .iter()
+            .find_map(|(alias, base)| base.eq_ignore_ascii_case(table).then_some(alias.as_str()))
+            .unwrap_or(table);
+        dimension::physical_key_binding(
+            catalog,
+            expr,
+            table,
+            alias,
+            Some(&allowed_dimension_keys),
+        )?;
+    }
     for (alias, query_sql) in dimension_queries {
         match dimension::query_cardinality(query_sql)? {
             dimension::QueryCardinality::Singleton => {}

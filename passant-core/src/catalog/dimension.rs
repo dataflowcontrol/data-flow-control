@@ -471,23 +471,28 @@ pub(crate) enum QueryCardinality {
 }
 
 pub(crate) fn query_cardinality(sql: &str) -> Result<QueryCardinality, RewriteError> {
-    use sqlparser::ast::GroupByExpr;
     let Statement::Query(query) = crate::parser::parse_query(sql)? else {
         return Ok(QueryCardinality::Unknown);
     };
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return Ok(QueryCardinality::Unknown);
-    };
-    // Reject all caps/modifiers conservatively rather than interpreting dialect-specific
-    // syntax (or accidentally treating LIMIT 0 as an exactly-one query).
+    classify_query(&query)
+}
+
+fn classify_query(query: &Query) -> Result<QueryCardinality, RewriteError> {
+    use sqlparser::ast::GroupByExpr;
     if query.with.is_some()
         || query.limit.is_some()
         || query.offset.is_some()
         || query.fetch.is_some()
         || !query.limit_by.is_empty()
-        || select.having.is_some()
-        || select.qualify.is_some()
     {
+        return Ok(QueryCardinality::Unknown);
+    }
+    let select = match query.body.as_ref() {
+        SetExpr::Query(inner) => return classify_query(inner),
+        SetExpr::Select(select) => select,
+        _ => return Ok(QueryCardinality::Unknown),
+    };
+    if select.having.is_some() || select.qualify.is_some() {
         return Ok(QueryCardinality::Unknown);
     }
     // SQL set-returning functions in a target list can multiply even a
@@ -686,4 +691,26 @@ pub(crate) fn key_bindings(
             _ => Err(unsupported(&format!("'{alias}.{key}' has an ambiguous policy key binding"))),
         }
     }).collect()
+}
+
+/// Metadata proves uniqueness; a mutable row-count sample never does.
+pub(crate) fn physical_key_binding(
+    catalog: &TableCatalog,
+    expr: &Expr,
+    table: &str,
+    alias: &str,
+    allowed: Option<&HashSet<TableKey>>,
+) -> Result<(String, Expr), RewriteError> {
+    let mut candidates = Vec::new();
+    for key in catalog.unique_column_names(table) {
+        if let Ok(mut binding) = key_bindings(expr, alias, &[key], allowed) {
+            candidates.append(&mut binding);
+        }
+    }
+    if candidates.len() != 1 {
+        return Err(unsupported(&format!(
+            "'{alias}' needs one unambiguous equality on an enforced unique key"
+        )));
+    }
+    Ok(candidates.remove(0))
 }

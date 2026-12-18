@@ -57,3 +57,70 @@ def test_dimension_ambiguous_or_missing_binding_fails_at_registration(constraint
             )
         )
     assert conn.policies() == []
+
+
+@pytest.mark.parametrize(
+    "kind, outcomes",
+    [
+        ("source", ("allowed", "retry")),
+        ("dimension", ("allowed", "allowed")),
+    ],
+)
+def test_verified_income_independent_lookup_vs_actual_contributors(kind, outcomes):
+    raw = duckdb.connect()
+    raw.execute("""
+      CREATE TABLE deposits(id INT, account_id INT, amount INT, verified INT);
+      CREATE TABLE income(account_id INT, qualifies BOOLEAN);
+      INSERT INTO deposits VALUES (1, 9, 5000, 1), (2, 9, 5000, 0),
+                                  (3, 10, 1, 0);
+    """)
+    conn = dfc(raw)
+    premise = {
+        "source": """
+          SOURCE REQUIRED deposits AS d
+          SINK income AS s
+          CONSTRAINT MIN(d.account_id) = s.account_id AND MIN(d.verified) = 1
+        """,
+        "dimension": """
+          SINK income AS s
+          DIMENSION (
+            SELECT v.account_id AS account_id,
+                   SUM(CASE WHEN v.verified = 1 THEN v.amount ELSE 0 END) AS available
+            FROM deposits AS v GROUP BY v.account_id
+          ) AS d
+          CONSTRAINT d.account_id = s.account_id AND s.qualifies AND d.available >= 5000
+        """,
+    }[kind]
+    conn.register_policy(
+        Policy.from_pgn(premise + " ON FAIL RETRY('regz experiment policy violation')")
+    )
+    for dep, expected in enumerate(outcomes, 1):
+        raw.execute("DELETE FROM income")
+        result = conn.execute(f"""INSERT INTO income
+            SELECT account_id, SUM(amount) >= 5000 AS qualifies
+            FROM deposits WHERE id = {dep} GROUP BY account_id""")
+        assert result.status == expected
+        assert raw.execute("SELECT * FROM income").fetchall() == (
+            [(9, True)] if expected == "allowed" else []
+        )
+
+
+def test_physical_dimension_needs_enforced_unique_key_and_keeps_missing_row_visible():
+    raw = duckdb.connect()
+    raw.execute("""
+      CREATE TABLE inputs(id INT);
+      CREATE TABLE target(id INT);
+      CREATE TABLE dim(id INT, valid BOOLEAN);
+      CREATE TABLE unique_dim(id INT PRIMARY KEY, valid BOOLEAN);
+      INSERT INTO inputs VALUES (1), (2);
+      INSERT INTO unique_dim VALUES (1, TRUE);
+    """)
+    conn = dfc(raw)
+    policy = """SINK target AS s DIMENSION {} AS d
+       CONSTRAINT d.id = s.id AND d.valid ON FAIL RETRY('regz experiment policy violation')"""
+    with pytest.raises(Exception, match="unique key"):
+        conn.register_policy(Policy.from_pgn(policy.format("dim")))
+    conn.register_policy(Policy.from_pgn(policy.format("unique_dim")))
+    assert conn.execute("INSERT INTO target SELECT id FROM inputs").status == "retry"
+    assert raw.execute("SELECT * FROM target").fetchall() == []
+    assert conn.execute("INSERT INTO target SELECT id FROM inputs WHERE id = 1").status == "allowed"
