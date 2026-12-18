@@ -5,16 +5,14 @@ import pytest
 from data_flow_control import PassantRewriteError, Policy, RetryViolation, dfc
 
 
-def _connection(constraint, *, dimension=False):
+def _connection(constraint):
     raw = duckdb.connect(config={"lambda_syntax": "ENABLE_SINGLE_ARROW"})
     raw.execute("CREATE TABLE target(x INTEGER)")
     raw.execute("CREATE TABLE lookup(x INTEGER); INSERT INTO lookup VALUES (9)")
     conn = dfc(raw)
-    dimension_clause = "DIMENSION lookup AS d " if dimension else ""
     conn.register_policy(
         Policy.from_pgn(
-            f"SINK target AS i {dimension_clause}CONSTRAINT {constraint} "
-            "ON FAIL RETRY('predicate rejected')"
+            f"SINK target AS i CONSTRAINT {constraint} ON FAIL RETRY('predicate rejected')"
         )
     )
     return raw, conn
@@ -60,7 +58,7 @@ def test_sink_reference_inside_subquery_allows_and_retries(constraint):
     ],
 )
 def test_inner_aliases_do_not_capture_sink_references(constraint):
-    raw, conn = _connection(constraint, dimension=True)
+    raw, conn = _connection(constraint)
     with conn:
         conn.execute("INSERT INTO target SELECT 1")
         with pytest.raises(RetryViolation, match="predicate rejected"):
@@ -83,7 +81,7 @@ def test_not_exists_recipient_counterexample_with_quoted_sink_field(cc, bcc, rej
     raw.execute("CREATE TABLE recipients(email VARCHAR)")
     raw.execute("INSERT INTO recipients VALUES ('allowed@example.test')")
     policy = Policy.from_pgn(
-        "SINK target AS i DIMENSION recipients AS d CONSTRAINT NOT EXISTS ("
+        "SINK target AS i CONSTRAINT NOT EXISTS ("
         "SELECT 1 FROM unnest(string_split(lower(coalesce(i.\"to\", '') || ',' || "
         "coalesce(i.cc, '') || ',' || coalesce(i.bcc, '')), ',')) AS r(address) "
         "WHERE trim(r.address) <> '' AND NOT EXISTS "
@@ -113,7 +111,7 @@ def test_not_exists_recipient_counterexample_with_quoted_sink_field(cc, bcc, rej
 
 @pytest.mark.parametrize("projection", ["x", "s.x"])
 def test_nested_policy_scope_rejects_potential_projection_capture(projection):
-    raw, conn = _connection("EXISTS (SELECT 1 FROM lookup AS s WHERE i.x = s.x)", dimension=True)
+    raw, conn = _connection("EXISTS (SELECT 1 FROM lookup AS s WHERE i.x = s.x)")
     with conn:
         # Replacing i.x with bare x or s.x would accidentally bind lookup's x=9,
         # allowing this x=1 input. Until alpha-renaming/materialization is available,
@@ -124,9 +122,7 @@ def test_nested_policy_scope_rejects_potential_projection_capture(projection):
 
 
 def test_qualified_outer_projection_is_preserved_inside_nested_lookup():
-    raw, conn = _connection(
-        "EXISTS (SELECT 1 FROM lookup AS l WHERE i.x = 1 AND l.x = 9)", dimension=True
-    )
+    raw, conn = _connection("EXISTS (SELECT 1 FROM lookup AS l WHERE i.x = 1 AND l.x = 9)")
     with conn:
         conn.execute("INSERT INTO target SELECT s.x FROM (SELECT 1 AS x) AS s")
         with pytest.raises(RetryViolation, match="predicate rejected"):

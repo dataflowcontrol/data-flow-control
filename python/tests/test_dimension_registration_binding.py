@@ -41,7 +41,6 @@ def test_dimension_dependency_error_is_atomic(query):
         "SELECT u.id FROM users u WHERE u.id > 0",
         "SELECT u.id AS id FROM users u JOIN roles r ON u.id=r.id ORDER BY id",
         "SELECT MAX(id) AS id FROM users HAVING MAX(id)>0",
-        "SELECT 1 AS id",
         "SELECT id FROM users UNION SELECT id FROM roles",
         "SELECT id FROM (SELECT id FROM users UNION ALL SELECT id FROM roles) AS d",
         "SELECT (SELECT MAX(id) FROM users) AS id",
@@ -49,18 +48,19 @@ def test_dimension_dependency_error_is_atomic(query):
         "SELECT a.id AS id FROM users a JOIN roles b ON b.id=a.id JOIN users c ON c.id=b.id",
     ],
 )
-def test_dimension_explicit_dependencies_register(query):
+def test_dimension_requires_cardinality_proof_even_with_bound_dependencies(query):
     raw = duckdb.connect()
     raw.execute(
         "CREATE TABLE source(x INT); CREATE TABLE users(id INT); CREATE TABLE roles(id INT)"
     )
     with dfc(raw) as conn:
-        conn.register_policy(
-            Policy.from_pgn(
-                f"SOURCE source DIMENSION ({query}) d CONSTRAINT source.x > 0 AND d.id > 0 ON FAIL REMOVE"
+        with pytest.raises(PassantRewriteError, match="no provable singleton"):
+            conn.register_policy(
+                Policy.from_pgn(
+                    f"SOURCE source DIMENSION ({query}) d CONSTRAINT source.x > 0 AND d.id > 0 ON FAIL REMOVE"
+                )
             )
-        )
-        assert len(conn.policies()) == 1
+        assert conn.policies() == []
 
 
 @pytest.mark.parametrize(
@@ -119,7 +119,9 @@ def test_nested_dimension_guards_finish_before_a_matching_update():
         conn.register_policy(policy)
         result = conn.execute("INSERT INTO FinishInput SELECT 'done'")
         assert result.status == "retry"
-        assert [message.message for message in result.messages] == ["Complete employee enrollment first."]
+        assert [message.message for message in result.messages] == [
+            "Complete employee enrollment first."
+        ]
         assert raw.execute("SELECT * FROM FinishInput").fetchall() == []
         raw.execute("INSERT INTO updates VALUES ('E1', MAP {'enrollmentStatus': 'Confirmed'})")
         result = conn.execute("INSERT INTO FinishInput SELECT 'done'")

@@ -7,10 +7,7 @@ use crate::identifiers::TableKey;
 use crate::policy::{PolicyIr, Resolution};
 use crate::policy_store::PolicyStore;
 use crate::rewrite_stats::RewriteStatsCell;
-use crate::rewriter::dimensions::{
-    constraint_references_skipped_dimensions, inject_policy_dimensions,
-};
-use crate::rewriter::expr::bool_literal;
+use crate::rewriter::dimensions::lower_query_dimensions;
 use crate::rewriter::expr::{add_filter, and_expr};
 use crate::rewriter::insert_output_policy::{
     build_insert_body_policy_filter, should_defer_insert_output_policy,
@@ -112,7 +109,7 @@ pub(crate) fn build_policy_resolution_actions(
     context: &RewriteContext,
     is_aggregation: bool,
     applicable: Vec<(usize, &PolicyIr, PolicyApplicability)>,
-    diagnostics: &mut ScopePlanDiagnostics,
+    _diagnostics: &mut ScopePlanDiagnostics,
 ) -> Result<Vec<PolicyResolutionAction>, crate::diagnostics::RewriteError> {
     if is_aggregation
         && applicable
@@ -137,16 +134,6 @@ pub(crate) fn build_policy_resolution_actions(
         {
             continue;
         }
-        let cached_dimension_plan = store
-            .compiled(index)
-            .and_then(|entry| entry.dimension_join_plan.as_ref());
-        let skipped_dimensions = inject_policy_dimensions(
-            select,
-            policy,
-            catalog,
-            &mut diagnostics.warnings,
-            cached_dimension_plan,
-        )?;
         let table_scope = TableScope::from_select(select);
         let constraint_ctx = ConstraintExprCtx {
             store,
@@ -160,16 +147,9 @@ pub(crate) fn build_policy_resolution_actions(
             sink_alias,
             source_aliases,
             description,
-            dimension_aliases,
             ..
         } = policy;
-        let mut expr = if constraint_references_skipped_dimensions(
-            constraint,
-            &skipped_dimensions,
-            dimension_aliases,
-        ) {
-            bool_literal(false)
-        } else if let (Some(plan), Some(crate::rewriter::types::InsertRewriteSite::Body)) = (
+        let mut expr = if let (Some(plan), Some(crate::rewriter::types::InsertRewriteSite::Body)) = (
             context.insert_output_policy.as_ref(),
             context.insert_rewrite_site.as_ref(),
         ) && plan.policy_indices.contains(&index)
@@ -203,6 +183,7 @@ pub(crate) fn build_policy_resolution_actions(
         {
             expr = and_expr(guard, expr);
         }
+        let expr = lower_query_dimensions(expr, policy, select, catalog)?;
         let mut action = action_for_resolution(expr, on_fail, description.clone(), policy, index)?;
         if let PolicyResolutionAction::Message { policy_index, .. } = &mut action {
             *policy_index = store.original_policy_index(index).unwrap_or(index);

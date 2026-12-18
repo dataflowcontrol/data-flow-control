@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.2
+
+- Prove singleton DIMENSION output at registration, or require an unambiguous
+  equality binding from the source or proposed sink row to a provably unique
+  dimension key. Missing keyed rows cannot silently drop candidates or permit writes.
+- Existing multirow dimensions without a provable binding are rejected. Use an
+  explicit quantified subquery or a scalar aggregate when a policy intentionally
+  examines several rows. See developer-docs/policy-registration-catalog.md.
+
 ## 0.3.1
 
 - Bind aliased derived tables, positional set operations such as `UNION`,

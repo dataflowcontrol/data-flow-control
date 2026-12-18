@@ -39,7 +39,23 @@ def _introspect_information_schema(conn: Any, *, dialect: str) -> dict:
         ORDER BY table_schema, table_name, ordinal_position
         """
     )
-    return _snapshot_from_rows(cursor.fetchall(), conn=conn, dialect=dialect)
+    snapshot = _snapshot_from_rows(cursor.fetchall(), conn=conn, dialect=dialect)
+    cursor.execute(
+        """
+        SELECT n.nspname, c.relname, a.attname
+        FROM pg_catalog.pg_constraint k
+        JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.conkey[1]
+        WHERE k.contype IN ('p', 'u') AND NOT k.condeferrable AND k.convalidated
+          AND cardinality(k.conkey) = 1
+        """
+    )
+    snapshot["unique_columns"] = [
+        [table if schema == "public" else f"{schema}.{table}", column]
+        for schema, table, column in cursor.fetchall()
+    ]
+    return snapshot
 
 
 def _introspect_umbra_catalog(conn: Any) -> dict:

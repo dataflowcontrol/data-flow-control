@@ -329,7 +329,12 @@ fn plan_join_policy_pushdown(
         else {
             continue;
         };
-        if !required_sources.is_empty() || sink.is_some() || sources.len() < 2 {
+        if !required_sources.is_empty()
+            || sink.is_some()
+            || sources.len() < 2
+            || !policy.dimension_tables().is_empty()
+            || !policy.dimension_queries().is_empty()
+        {
             continue;
         }
         let constraint_ctx = ConstraintExprCtx {

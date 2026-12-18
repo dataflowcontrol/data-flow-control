@@ -128,23 +128,16 @@ fn scan_min_max_preserve_full_expression() {
 
 #[test]
 fn dimension_table_constraint_references_external_context() {
-    assert_rewrite(
-        "SELECT foo.id FROM foo JOIN regions ON foo.region_id = regions.id",
-        &[PolicyIr::Pgn {
-            sources: vec!["foo".to_string()],
-            required_sources: Vec::new(),
-            dimension_tables: vec!["regions".to_string()],
-            dimension_aliases: std::collections::HashMap::new(),
-            dimension_queries: std::collections::HashMap::new(),
-            sink: None,
-            sink_alias: None,
-            source_aliases: std::collections::HashMap::new(),
-            constraint: "max(foo.id) > 1 AND regions.code = 'US'".to_string(),
-            on_fail: Resolution::Remove,
-            description: None,
-        }],
-        "SELECT foo.id FROM foo JOIN regions ON foo.region_id = regions.id WHERE foo.id > 1 AND regions.code = 'US'",
-    );
+    let mut catalog = family_catalog();
+    catalog.register_unique_column("foo", "region_id");
+    catalog.register_unique_column("regions", "id");
+    let mut r = passant_core::PassantRewriter::with_catalog(catalog);
+    r.register_policy_text("SOURCE foo DIMENSION regions AS r CONSTRAINT foo.region_id = r.id AND r.code = 'US' ON FAIL REMOVE").unwrap();
+    let sql = r
+        .rewrite("SELECT foo.id FROM foo JOIN regions ON foo.region_id = regions.id")
+        .unwrap();
+    assert_eq!(sql.matches("JOIN regions").count(), 1, "{sql}");
+    assert!(sql.contains("__passant_dim_lookup_"), "{sql}");
 }
 
 #[test]

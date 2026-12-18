@@ -31,142 +31,59 @@ fn dimension_policy(
 }
 
 #[test]
-fn injects_singleton_dimension_via_cross_join() {
+fn singleton_dimension_is_an_independent_scalar() {
     let mut catalog = TableCatalog::new();
-    catalog.register_table("foo", vec!["id".to_string(), "region_id".to_string()]);
-    catalog.register_table("session_user", vec!["user_id".to_string()]);
-    catalog.register_table_row_count("session_user", 1);
-    let policy = dimension_policy(
-        &["foo"],
-        &["session_user"],
-        &[("u", "session_user")],
-        "max(foo.id) > 0 AND u.user_id = 1",
-    );
-    let sql = rewrite_with_catalog("SELECT foo.id FROM foo", &[policy], catalog);
-    assert!(
-        sql.contains("CROSS JOIN") && sql.contains("session_user"),
-        "expected singleton dimension cross join: {sql}"
-    );
-    assert!(
-        sql.contains("u.user_id = 1"),
-        "expected dimension predicate: {sql}"
-    );
+    catalog.register_table("foo", vec!["id".into()]);
+    let mut r = passant_core::PassantRewriter::with_catalog(catalog);
+    r.register_policy_text("SOURCE foo DIMENSION (SELECT 1 AS user_id) AS u CONSTRAINT max(foo.id) > 0 AND u.user_id = 1 ON FAIL REMOVE").unwrap();
+    let sql = r.rewrite("SELECT foo.id FROM foo").unwrap();
+    assert!(sql.contains("SELECT 1 AS user_id"), "{sql}");
+    assert!(!sql.contains("CROSS JOIN"), "{sql}");
 }
 
 #[test]
-fn skipped_dimension_with_predicate_fails_closed() {
-    let mut catalog = TableCatalog::new();
-    catalog.register_table("foo", vec!["id".to_string()]);
-    catalog.register_table("regions", vec!["id".to_string(), "code".to_string()]);
-    catalog.register_table_row_count("regions", 2);
-    let policy = dimension_policy(
-        &["foo"],
-        &["regions"],
-        &[],
-        "max(foo.id) > 0 AND regions.code = 'US'",
-    );
-    let sql = rewrite_with_catalog("SELECT foo.id FROM foo", &[policy], catalog);
-    assert!(
-        sql.contains("WHERE false") || sql.contains("where false"),
-        "unjoined dimension predicate should fail closed: {sql}"
-    );
-    assert!(
-        !sql.contains("regions.code"),
-        "dimension columns should not appear when dimension was not joined: {sql}"
-    );
+fn rejects_unkeyed_or_nonunique_physical_dimensions_during_registration() {
+    for sample_size in [1, 2] {
+        for predicate in ["r.code = 'US'", "r.id = foo.id AND r.code = 'US'"] {
+            let mut catalog = TableCatalog::new();
+            catalog.register_table("foo", vec!["id".into()]);
+            catalog.register_unique_column("foo", "id");
+            catalog.register_table("regions", vec!["id".into(), "code".into()]);
+            catalog.register_table_row_count("regions", sample_size);
+            let policy = dimension_policy(&["foo"], &["regions"], &[("r", "regions")], predicate);
+            let error = catalog
+                .validate_policy(
+                    &policy,
+                    &passant_core::AggregateRegistry::for_dialect(passant_core::SqlDialect::DuckDb),
+                )
+                .expect_err(
+                    "an observed row count and nonunique identifier do not prove cardinality",
+                );
+            assert!(error.to_string().contains("unique key"), "{error}");
+        }
+    }
 }
 
 #[test]
-fn skips_dimension_without_join_key_or_singleton() {
+fn qualified_physical_lookup_does_not_add_joins_or_trust_existing_query_aliases() {
     let mut catalog = TableCatalog::new();
-    catalog.register_table("foo", vec!["id".to_string(), "region_id".to_string()]);
-    catalog.register_table("regions", vec!["id".to_string(), "code".to_string()]);
-    catalog.register_table_row_count("regions", 2);
+    catalog.register_table("foo", vec!["id".into(), "region_id".into()]);
+    catalog.register_unique_column("foo", "region_id");
+    catalog.register_table("regions", vec!["id".into(), "code".into()]);
+    catalog.register_unique_column("regions", "id");
     let policy = dimension_policy(
         &["foo"],
         &["regions"],
-        &[],
-        "max(foo.id) > 0 AND regions.code = 'US'",
+        &[("r", "regions")],
+        "foo.region_id = r.id AND r.code = 'US'",
     );
-    let sql = rewrite_with_catalog("SELECT foo.id FROM foo", &[policy], catalog);
-    assert!(
-        !sql.contains("JOIN regions") && !sql.contains("CROSS JOIN regions"),
-        "unsafe dimension should not be joined into FROM: {sql}"
-    );
-}
-
-#[test]
-fn dimension_already_in_query_is_not_duplicated() {
-    assert_rewrite(
+    let sql = rewrite_with_catalog(
         "SELECT foo.id FROM foo JOIN regions ON foo.region_id = regions.id",
-        &[dimension_policy(
-            &["foo"],
-            &["regions"],
-            &[],
-            "max(foo.id) > 1 AND regions.code = 'US'",
-        )],
-        "SELECT foo.id FROM foo JOIN regions ON foo.region_id = regions.id WHERE foo.id > 1 AND regions.code = 'US'",
+        &[policy],
+        catalog,
     );
-}
-
-#[test]
-fn dimension_alias_qualifiers_rewrite_after_injection() {
-    let mut catalog = TableCatalog::new();
-    catalog.register_table("foo", vec!["id".to_string()]);
-    catalog.register_table("session_user", vec!["id".to_string(), "name".to_string()]);
-    catalog.register_table_row_count("session_user", 1);
-    let policy = dimension_policy(
-        &["foo"],
-        &["session_user"],
-        &[("u", "session_user")],
-        "max(foo.id) > 0 AND u.id = 1",
-    );
-    let sql = rewrite_with_catalog("SELECT foo.id FROM foo", &[policy], catalog);
-    assert!(
-        sql.contains("session_user") && sql.contains("u"),
-        "expected aliased dimension in FROM: {sql}"
-    );
-    assert!(
-        sql.contains("u.id = 1"),
-        "expected dimension filter to keep policy alias: {sql}"
-    );
-}
-
-#[test]
-fn dimension_subquery_alias_in_constraint_rewrites() {
-    let mut catalog = TableCatalog::new();
-    catalog.register_table("foo", vec!["id".to_string()]);
-    catalog.register_table("session_user", vec!["user_id".to_string()]);
-    catalog.register_table_row_count("session_user", 1);
-    let mut dimension_aliases = HashMap::new();
-    dimension_aliases.insert("u".to_string(), "u".to_string());
-    let mut dimension_queries = HashMap::new();
-    dimension_queries.insert(
-        "u".to_string(),
-        "(SELECT user_id FROM session_user)".to_string(),
-    );
-    let policy = PolicyIr::Pgn {
-        sources: vec!["foo".to_string()],
-        required_sources: Vec::new(),
-        dimension_tables: Vec::new(),
-        dimension_aliases,
-        dimension_queries,
-        sink: None,
-        sink_alias: None,
-        source_aliases: HashMap::new(),
-        constraint: "max(foo.id) > 0 AND u.user_id = 1".to_string(),
-        on_fail: Resolution::Remove,
-        description: None,
-    };
-    let sql = rewrite_with_catalog("SELECT foo.id FROM foo", &[policy], catalog);
-    assert!(
-        sql.contains("u.user_id = 1"),
-        "expected dimension subquery alias in rewritten SQL: {sql}"
-    );
-    assert!(
-        sql.contains("SELECT user_id FROM session_user") || sql.contains("session_user"),
-        "expected dimension subquery injected: {sql}"
-    );
+    assert_eq!(sql.matches("JOIN regions").count(), 1, "{sql}");
+    assert!(sql.contains("__passant_dim_lookup_"), "{sql}");
 }
 
 #[test]
@@ -194,13 +111,4 @@ fn catalog_rejects_unknown_dimension_table() {
         )
         .expect_err("missing dimension table");
     assert!(err.to_string().contains("Dimension table 'missing_dim'"));
-}
-
-// Explicit schema model for this test family (not inferred from policies).
-fn family_catalog() -> passant_core::TableCatalog {
-    crate::common::fixture_catalog(&[("foo", &["id", "region_id"]), ("regions", &["id", "code"])])
-}
-
-fn assert_rewrite(sql: &str, policies: &[passant_core::PolicyIr], expected: &str) {
-    crate::common::assert_rewrite_with_catalog(sql, policies, expected, family_catalog());
 }

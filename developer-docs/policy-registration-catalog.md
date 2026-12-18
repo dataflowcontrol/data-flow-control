@@ -88,3 +88,42 @@ INSERT-output aggregate plans with explicit final-endpoint handling remain usabl
 Successful INSERT retains its INSERT wrapper; output checking does not turn a write
 into a SELECT. If schema changes occur through the raw database connection rather
 than `Connection`, call `refresh_catalog(force=True)` before rewriting.
+
+### DIMENSION cardinality
+
+Catalog binding and cardinality are separate checks. A dimension must prove
+one output row from its SQL shape (an uncapped literal SELECT or an uncapped
+global aggregate without HAVING), or prove a unique lookup key and bind
+each key column with a top-level conjunctive equality to a declared SOURCE
+or pre-write SINK. Derived grouping keys must be projected unambiguously;
+physical single-column keys must be enforced by the database catalog. A
+mutable row-count observation, arbitrary LIMIT, OR clause, or nonunique
+lookup is not a uniqueness proof. Unsupported SQL shapes fail registration.
+PostgreSQL introspection records non-deferrable single-column primary and
+unique constraints. Composite physical constraints and general proof of
+uniqueness for arbitrary SQL are outside this implementation.
+
+The rewrite evaluates dimensions as scalar lookups, not joins that multiply
+contributors or filter away would-be writes. A keyed lookup finds at most
+one row; if no row matches, SQL returns NULL and the required equality is
+not true. As before, only SQL TRUE passes a policy predicate. Unsupported
+nested policy-subquery scopes fail explicitly. This change does not add raw
+INSERT VALUES support to native RETRY.
+
+#### Migrating previously accepted policies
+
+- Replace an unkeyed session/context table with a literal singleton, or a
+  global aggregate that yields the policy decision even when the input is
+  empty. A table that happened to contain one row at registration no longer
+  proves singleton cardinality.
+- For a known lookup, declare the database key, and use a direct equality
+  such as `lookup.id = proposed.lookup_id AND lookup.allowed`. For grouped
+  dimensions, project the grouping keys and bind every one.
+- If the intended relationship was existential or universal over many rows,
+  state that explicitly in a policy's `EXISTS` or `NOT EXISTS` subquery instead
+  of declaring those tables as scalar DIMENSIONs. For example, a restriction
+  on decision provenance can use `NOT EXISTS (SELECT 1 FROM used_columns c
+  JOIN protected_columns p ON ... WHERE c.query_id = proposed.query_id)`;
+  join and filter the independent evidence inside that subquery.
+- Do not add `LIMIT 1` to silence an ambiguous lookup. Decide which row should
+  match, or express what should happen over all matches.

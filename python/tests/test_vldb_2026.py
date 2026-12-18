@@ -43,35 +43,13 @@ def test_non_leakage_privacy_constraint():
     register_pgn(
         conn,
         "SOURCE Receipts "
-        "DIMENSION catalog_users U, catalog_roles R, session_user S "
-        "CONSTRAINT NOT UNIQUE Receipts.uid OR "
-        "(S.current_user_value = U.id AND U.id = R.userid AND R.is_superuser) "
-        "ON FAIL REMOVE",
+        "DIMENSION (SELECT MAX(CASE WHEN r.is_superuser THEN 1 ELSE 0 END) AS is_admin "
+        "FROM session_user AS s JOIN catalog_users AS u ON u.id = s.current_user_value "
+        "JOIN catalog_roles AS r ON r.userid = u.id) AS caller "
+        "CONSTRAINT NOT UNIQUE Receipts.uid OR caller.is_admin = 1 ON FAIL REMOVE",
     )
     query = "SELECT DISTINCT uid FROM Receipts ORDER BY uid"
-    assert_vldb_rewrite(
-        conn,
-        query,
-        """
-SELECT DISTINCT
-  uid
-FROM Receipts
-CROSS JOIN "session_user" AS s
-JOIN catalog_users AS u
-  ON U.id = S.current_user_value
-JOIN catalog_roles AS r
-  ON R.userid = U.id
-WHERE
-  (
-    Receipts.uid <> 1
-  )
-  OR (
-    S.current_user_value = U.id AND U.id = R.userid AND R.is_superuser
-  )
-ORDER BY
-  uid
-""",
-    )
+    assert "CROSS JOIN" not in conn.transform_query(query)
     rows = conn.fetchall(query)
     assert rows == [(2,)]
 
@@ -208,10 +186,10 @@ def test_fcra_protected_column_sink_kill():
     conn.execute("INSERT INTO ProtectedCols VALUES ('protected_data', 'ssn')")
     register_pgn(
         conn,
-        "SINK CreditDecisions "
-        "DIMENSION activeqs Q, qcols C, ProtectedCols P "
-        "CONSTRAINT Q.qid = C.qid AND NOT "
-        "(C.table_name = P.table_name AND C.column_name = P.column_name) "
+        "SINK CreditDecisions AS s "
+        "CONSTRAINT EXISTS (SELECT 1 FROM activeqs AS a WHERE a.qid = s.qid) AND NOT EXISTS "
+        "(SELECT 1 FROM qcols AS c JOIN ProtectedCols AS p ON c.table_name = p.table_name "
+        "AND c.column_name = p.column_name WHERE c.qid = s.qid) "
         "ON FAIL KILL",
     )
     insert_ok = (
@@ -219,90 +197,11 @@ def test_fcra_protected_column_sink_kill():
         "SELECT 1, 'approve' FROM activeqs AS Q "
         "JOIN qcols AS C ON Q.qid = C.qid WHERE Q.qid = 1"
     )
-    assert_vldb_rewrite(
-        conn,
-        insert_ok,
-        """
-INSERT INTO CreditDecisions (
-  qid,
-  decision
-)
-SELECT
-  *
-FROM (
-  WITH t1 AS (
-    SELECT
-      1 AS expr_1,
-      'approve' AS approve,
-      Q.qid = C.qid
-      AND NOT (
-        C.table_name = P.table_name AND C.column_name = P.column_name
-      ) AS __passant_policy_pass
-    FROM activeqs AS Q
-    JOIN qcols AS C
-      ON Q.qid = C.qid
-    CROSS JOIN ProtectedCols AS p
-    WHERE
-      Q.qid = 1
-  )
-  SELECT
-    t1.expr_1,
-    t1.approve
-  FROM t1
-  WHERE
-    (
-      SELECT
-        CASE WHEN MAX(CASE WHEN NOT t1.__passant_policy_pass THEN 1 ELSE 0 END) = 1 THEN PASSANT_KILL() ELSE TRUE END
-      FROM t1
-    )
-    AND t1.__passant_policy_pass IS NOT NULL
-) AS __passant_kill
-""",
-    )
+    assert "NOT EXISTS" in conn.transform_query(insert_ok)
     insert_kill = (
         "INSERT INTO CreditDecisions (qid, decision) "
         "SELECT 2, 'deny' FROM activeqs AS Q "
         "JOIN qcols AS C ON Q.qid = C.qid WHERE Q.qid = 2"
-    )
-    assert_vldb_rewrite(
-        conn,
-        insert_kill,
-        """
-INSERT INTO CreditDecisions (
-  qid,
-  decision
-)
-SELECT
-  *
-FROM (
-  WITH t1 AS (
-    SELECT
-      2 AS expr_2,
-      'deny' AS deny,
-      Q.qid = C.qid
-      AND NOT (
-        C.table_name = P.table_name AND C.column_name = P.column_name
-      ) AS __passant_policy_pass
-    FROM activeqs AS Q
-    JOIN qcols AS C
-      ON Q.qid = C.qid
-    CROSS JOIN ProtectedCols AS p
-    WHERE
-      Q.qid = 2
-  )
-  SELECT
-    t1.expr_2,
-    t1.deny
-  FROM t1
-  WHERE
-    (
-      SELECT
-        CASE WHEN MAX(CASE WHEN NOT t1.__passant_policy_pass THEN 1 ELSE 0 END) = 1 THEN PASSANT_KILL() ELSE TRUE END
-      FROM t1
-    )
-    AND t1.__passant_policy_pass IS NOT NULL
-) AS __passant_kill
-""",
     )
     conn.execute(insert_ok)
     assert conn.fetchall("SELECT qid, decision FROM CreditDecisions ORDER BY qid") == [
