@@ -461,3 +461,229 @@ mod tests {
         }
     }
 }
+
+/// Cardinality evidence inferred from the syntax, not a mutable row count.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum QueryCardinality {
+    Singleton,
+    GroupKey(Vec<String>),
+    Unknown,
+}
+
+pub(crate) fn query_cardinality(sql: &str) -> Result<QueryCardinality, RewriteError> {
+    use sqlparser::ast::GroupByExpr;
+    let Statement::Query(query) = crate::parser::parse_query(sql)? else {
+        return Ok(QueryCardinality::Unknown);
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(QueryCardinality::Unknown);
+    };
+    // Reject all caps/modifiers conservatively rather than interpreting dialect-specific
+    // syntax (or accidentally treating LIMIT 0 as an exactly-one query).
+    if query.with.is_some()
+        || query.limit.is_some()
+        || query.offset.is_some()
+        || query.fetch.is_some()
+        || !query.limit_by.is_empty()
+        || select.having.is_some()
+        || select.qualify.is_some()
+    {
+        return Ok(QueryCardinality::Unknown);
+    }
+    // SQL set-returning functions in a target list can multiply even a
+    // global aggregate or a single group. Only scalar forms we recognise
+    // are accepted here; names outside the whitelist are not guessed.
+    struct ScalarProjection;
+    impl Visitor for ScalarProjection {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::Function(f) = expr {
+                if f.over.is_some()
+                    || !matches!(
+                        f.name.to_string().to_ascii_uppercase().as_str(),
+                        "COUNT" | "MIN" | "MAX" | "SUM" | "AVG" | "COALESCE"
+                    )
+                {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    if select
+        .projection
+        .iter()
+        .any(|item| !matches!(item.visit(&mut ScalarProjection), ControlFlow::Continue(())))
+    {
+        return Ok(QueryCardinality::Unknown);
+    }
+    let GroupByExpr::Expressions(groups, modifiers) = &select.group_by else {
+        return Ok(QueryCardinality::Unknown);
+    };
+    if !modifiers.is_empty() {
+        return Ok(QueryCardinality::Unknown);
+    }
+    if groups.is_empty() {
+        let root_aggregate = select.projection.iter().any(|item| {
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => return false,
+            };
+            let Expr::Function(f) = expr else {
+                return false;
+            };
+            f.over.is_none()
+                && matches!(
+                    f.name.to_string().to_ascii_uppercase().as_str(),
+                    "COUNT" | "MIN" | "MAX" | "SUM" | "AVG"
+                )
+        });
+        let no_from_scalar = select.from.is_empty()
+            && select.selection.is_none()
+            && select.projection.iter().all(|item| {
+                matches!(
+                    item,
+                    SelectItem::UnnamedExpr(Expr::Value(_))
+                        | SelectItem::ExprWithAlias {
+                            expr: Expr::Value(_),
+                            ..
+                        }
+                )
+            });
+        return Ok(if root_aggregate || no_from_scalar {
+            QueryCardinality::Singleton
+        } else {
+            QueryCardinality::Unknown
+        });
+    }
+    let mut keys = Vec::new();
+    for group in groups {
+        // Reject grouping sets, positional/group aliases, and computed expressions
+        // unless a later explicit proof can establish their binding.
+        if !matches!(group, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            return Ok(QueryCardinality::Unknown);
+        }
+        let matches: Vec<_> = select
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::ExprWithAlias { expr, alias } if expr == group => {
+                    Some(alias.value.clone())
+                }
+                SelectItem::UnnamedExpr(expr) if expr == group => match expr {
+                    Expr::Identifier(id) => Some(id.value.clone()),
+                    Expr::CompoundIdentifier(parts) => parts.last().map(|id| id.value.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if matches.len() != 1 {
+            return Ok(QueryCardinality::Unknown);
+        }
+        keys.push(matches[0].clone());
+    }
+    Ok(QueryCardinality::GroupKey(keys))
+}
+
+#[cfg(test)]
+mod cardinality_tests {
+    use super::{QueryCardinality, query_cardinality};
+
+    #[test]
+    fn proves_only_uncapped_singletons_and_exact_projected_group_keys() {
+        let cases = [
+            ("SELECT 1 AS x", QueryCardinality::Singleton),
+            (
+                "SELECT COUNT(*) AS n FROM t WHERE FALSE",
+                QueryCardinality::Singleton,
+            ),
+            ("SELECT 1 AS x WHERE FALSE", QueryCardinality::Unknown),
+            ("SELECT 1 AS x LIMIT 0", QueryCardinality::Unknown),
+            (
+                "SELECT COUNT(*) AS n FROM t HAVING COUNT(*) > 0",
+                QueryCardinality::Unknown,
+            ),
+            (
+                "SELECT COUNT(*) OVER () AS n FROM t",
+                QueryCardinality::Unknown,
+            ),
+            (
+                "SELECT t.x AS k, COUNT(*) AS n FROM t GROUP BY t.x",
+                QueryCardinality::GroupKey(vec!["k".to_string()]),
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM t GROUP BY t.x",
+                QueryCardinality::Unknown,
+            ),
+            (
+                "SELECT x AS a, x AS b, COUNT(*) AS n FROM t GROUP BY x",
+                QueryCardinality::Unknown,
+            ),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(query_cardinality(sql).unwrap(), want, "{sql}");
+        }
+    }
+}
+
+/// Extract a single unambiguous top-level conjunctive binding per proved key.
+pub(crate) fn key_bindings(
+    expr: &Expr,
+    alias: &str,
+    keys: &[String],
+    allowed_qualifiers: Option<&HashSet<TableKey>>,
+) -> Result<Vec<(String, Expr)>, RewriteError> {
+    use sqlparser::ast::BinaryOperator;
+    fn collect<'a>(expr: &'a Expr, xs: &mut Vec<(&'a Expr, &'a Expr)>) {
+        match expr {
+            Expr::Nested(child) => collect(child, xs),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                collect(left, xs);
+                collect(right, xs);
+            }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } => xs.push((left, right)),
+            _ => {}
+        }
+    }
+    fn qualified(expr: &Expr) -> Option<(&str, &str)> {
+        let Expr::CompoundIdentifier(parts) = expr else {
+            return None;
+        };
+        if parts.len() != 2 {
+            return None;
+        }
+        Some((&parts[0].value, &parts[1].value))
+    }
+    let mut equalities = Vec::new();
+    collect(expr, &mut equalities);
+    keys.iter().map(|key| {
+        let mut matches = Vec::new();
+        for (left, right) in &equalities {
+            for (dim, bound) in [(*left, *right), (*right, *left)] {
+                if !qualified(dim).is_some_and(|(table,col)|
+                    table.eq_ignore_ascii_case(alias) && col.eq_ignore_ascii_case(key)) {
+                    continue;
+                }
+                if let Some(allowed) = allowed_qualifiers
+                    && !qualified(bound).is_some_and(|(table,_)| allowed.contains(&TableKey::new(table))) {
+                    continue;
+                }
+                matches.push(bound.clone());
+            }
+        }
+        match matches.as_slice() {
+            [found] => Ok((key.clone(), found.clone())),
+            [] => Err(unsupported(&format!("'{alias}.{key}' needs an explicit conjunctive equality to a SOURCE or pre-write SINK column"))),
+            _ => Err(unsupported(&format!("'{alias}.{key}' has an ambiguous policy key binding"))),
+        }
+    }).collect()
+}

@@ -17,7 +17,7 @@ use crate::policy_compile::{
     ParsedPolicyConstraint, parse_policy_constraint, parse_policy_constraint_with_registry,
 };
 mod constraint_subquery;
-mod dimension;
+pub(crate) mod dimension;
 
 /// Catalog facts supplied at policy registration time (from any adapter snapshot).
 #[derive(Debug, Default, Clone)]
@@ -432,6 +432,21 @@ fn validate_pgn_policy_parsed(
     sink_names.insert(TableKey::new("_output_"));
     if let Some(sink_alias) = sink_alias {
         sink_names.insert(TableKey::new(sink_alias));
+    }
+
+    let allowed_dimension_keys = source_qualifier_names.union(&sink_names).cloned().collect();
+    for (alias, query_sql) in dimension_queries {
+        match dimension::query_cardinality(query_sql)? {
+            dimension::QueryCardinality::Singleton => {}
+            dimension::QueryCardinality::GroupKey(keys) => {
+                dimension::key_bindings(expr, alias, &keys, Some(&allowed_dimension_keys))?;
+            }
+            dimension::QueryCardinality::Unknown => {
+                return Err(RewriteError::unsupported_statement(format!(
+                    "DIMENSION '{alias}' has no provable singleton or unique projected grouping key"
+                )));
+            }
+        }
     }
 
     if !sources.is_empty() && sink.is_none() {

@@ -8,7 +8,7 @@ use crate::policy::{PolicyIr, Resolution};
 use crate::policy_store::PolicyStore;
 use crate::rewrite_stats::RewriteStatsCell;
 use crate::rewriter::dimensions::{
-    constraint_references_skipped_dimensions, inject_policy_dimensions,
+    constraint_references_skipped_dimensions, inject_policy_dimensions, lower_query_dimensions,
 };
 use crate::rewriter::expr::bool_literal;
 use crate::rewriter::expr::{add_filter, and_expr};
@@ -203,6 +203,7 @@ pub(crate) fn build_policy_resolution_actions(
         {
             expr = and_expr(guard, expr);
         }
+        let expr = lower_query_dimensions(expr, policy, select)?;
         let mut action = action_for_resolution(expr, on_fail, description.clone(), policy, index)?;
         if let PolicyResolutionAction::Message { policy_index, .. } = &mut action {
             *policy_index = store.original_policy_index(index).unwrap_or(index);

@@ -145,44 +145,117 @@ pub(crate) fn inject_policy_dimensions(
         break;
     }
 
-    for (alias, query_sql) in dimension_queries {
-        if joined_keys.contains(&TableKey::new(alias)) {
-            continue;
-        }
-        let factor = derived_dimension_factor(query_sql, alias)?;
-        let table_key = TableKey::new(alias);
-        let on = source_join_conditions.get(&table_key).cloned().or_else(|| {
-            dimension_edges.iter().find_map(|edge| {
-                if edge.left == table_key && joined_keys.contains(&edge.right) {
-                    Some(edge.on.clone())
-                } else if edge.right == table_key && joined_keys.contains(&edge.left) {
-                    Some(reverse_equality(&edge.on))
-                } else {
-                    None
-                }
-            })
-        });
-        let table = alias.as_str();
-        if let Some(join) =
-            plan_dimension_join(table, Some(alias), on.as_ref(), catalog, dimension_aliases)
-        {
-            warnings.extend(join.warnings);
-            append_dimension_join(select, factor, join.on)?;
-            joined_keys.insert(table_key);
-        } else if let Some(join) =
-            plan_dimension_join(table, Some(alias), None, catalog, dimension_aliases)
-        {
-            warnings.extend(join.warnings);
-            append_dimension_join(select, factor, join.on)?;
-            joined_keys.insert(table_key);
+    Ok(skipped)
+}
+
+/// Lower a dimension column to an independent, proven scalar lookup. The
+/// injected expression never adds rows to a base query (particularly a group).
+pub(crate) fn lower_query_dimensions(
+    mut expr: Expr,
+    policy: &PolicyIr,
+    select: &Select,
+) -> Result<Expr, RewriteError> {
+    use crate::catalog::dimension::{QueryCardinality, key_bindings, query_cardinality};
+    use sqlparser::ast::{Ident, Query, VisitMut, VisitorMut};
+    use std::ops::ControlFlow;
+    let PolicyIr::Pgn {
+        dimension_queries, ..
+    } = policy;
+    if dimension_queries.is_empty() {
+        return Ok(expr);
+    }
+    let scope = TableScope::from_select(select);
+    let mut serial = 0;
+    for (alias, sql) in dimension_queries {
+        let bindings = match query_cardinality(sql)? {
+            QueryCardinality::Singleton => Vec::new(),
+            QueryCardinality::GroupKey(keys) => key_bindings(&expr, alias, &keys, None)?,
+            QueryCardinality::Unknown => {
+                return Err(RewriteError::unsupported_statement(format!(
+                    "DIMENSION '{alias}' has no proven cardinality"
+                )));
+            }
+        };
+        let lookup = loop {
+            serial += 1;
+            let name = format!("__passant_dim_lookup_{serial}");
+            if !scope.base_tables.contains(&TableKey::new(&name))
+                && !scope
+                    .alias_by_base
+                    .as_map()
+                    .values()
+                    .any(|a| a.eq_ignore_ascii_case(&name))
+                && !expr.to_string().to_ascii_lowercase().contains(&name)
+            {
+                break name;
+            }
+        };
+        let quote = |name: &str| Ident::with_quote('"', name).to_string();
+        let predicate = if bindings.is_empty() {
+            String::new()
         } else {
-            warnings.push(expansion_warning(alias));
-            append_dimension_join(select, factor, None)?;
-            joined_keys.insert(table_key);
+            format!(
+                " WHERE {}",
+                bindings
+                    .iter()
+                    .map(|(key, bound)| { format!("{lookup}.{} = ({bound})", quote(key)) })
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            )
+        };
+        struct Lower<'a> {
+            alias: &'a str,
+            sql: &'a str,
+            lookup: &'a str,
+            predicate: &'a str,
+            depth: usize,
+        }
+        impl VisitorMut for Lower<'_> {
+            type Break = RewriteError;
+
+            fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
+                self.depth += 1;
+                ControlFlow::Continue(())
+            }
+            fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
+                self.depth -= 1;
+                ControlFlow::Continue(())
+            }
+            fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+                let Expr::CompoundIdentifier(parts) = expr else {
+                    return ControlFlow::Continue(());
+                };
+                if parts.len() != 2 || !parts[0].value.eq_ignore_ascii_case(self.alias) {
+                    return ControlFlow::Continue(());
+                }
+                if self.depth != 0 {
+                    return ControlFlow::Break(RewriteError::unsupported_statement(
+                        "DIMENSION alias inside an expression subquery requires explicit scoped lowering",
+                    ));
+                }
+                let col = parts[1].clone();
+                let text = format!(
+                    "(SELECT {}.{col} FROM ({}) AS {}{})",
+                    self.lookup, self.sql, self.lookup, self.predicate
+                );
+                match super::expr::parse_expr(&text) {
+                    Ok(replaced) => *expr = replaced,
+                    Err(error) => return ControlFlow::Break(error),
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        if let ControlFlow::Break(err) = expr.visit(&mut Lower {
+            alias,
+            sql,
+            lookup: &lookup,
+            predicate: &predicate,
+            depth: 0,
+        }) {
+            return Err(err);
         }
     }
-
-    Ok(skipped)
+    Ok(expr)
 }
 
 /// True when the constraint references a dimension table or alias that was not joined.
